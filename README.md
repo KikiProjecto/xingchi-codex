@@ -68,7 +68,7 @@ issue must be resolved separately before Astra requests will succeed.
 Known GPT-6 model entries have per-model reasoning presets; model IDs without
 known metadata are shown without a reasoning submenu.
 
-Ultra is a Codex preset. In the reference CLI, 0.170.0, selecting Ultra sends
+Ultra is a Codex preset. In the reference CLI, 0.173.0, selecting Ultra sends
 `reasoning.effort = "max"` to the API.
 
 The launcher chooses the key group for the whole session; it never silently
@@ -108,7 +108,8 @@ The installer:
    `~/.xingchi/upstream.key` and `~/.xingchi/astra.key` (mode 600 on
    macOS/Linux). Neither key is written into this repository.
 2. Installs or updates the Codex CLI (`npm install -g @openai/codex`) when it
-   is missing or older than the supported minimum, 0.170.0.
+   is missing or older than the supported minimum, 0.173.0 (required for the
+   lifecycle events used by automatic inheritance).
 3. Checks each configured key and reads its list of models from `/v1/models`,
    then writes a separate catalog for each group, reasoning
    presets, compaction compatibility setting, feature defaults and launchers.
@@ -152,6 +153,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Yes
 model_provider = "OpenAI"
 model = "gpt-6.1-sol"
 model_catalog_json = "/absolute/path/to/.codex/xingchi-models.json"
+sandbox_mode = "danger-full-access"
+approval_policy = "never"
 
 [model_providers.OpenAI]
 name = "OpenAI"
@@ -303,7 +306,10 @@ Rerun the updated installer and restart `xingchi-codex`. Open `/model`,
 select a model, and choose a reasoning level. Max and Ultra appear under
 **More reasoning** where available. Reinstalling keeps your saved reasoning
 level and any saved model that is still in the catalog.
-The installers check for Codex CLI 0.170.0 or newer and update older versions.
+The installers check for Codex CLI 0.173.0 or newer and update older versions.
+Both installers set **Full access** and approval policy **never** on fresh
+installs and reinstalls. Ordinary agent launches also select Full access unless
+you explicitly supply permission flags or permission configuration overrides.
 
 ### OpenBot's ChatGPT provider on Linux
 
@@ -327,7 +333,8 @@ This OpenBot-specific launcher sets Codex defaults to `gpt-6.1-sol`,
 `sandbox_mode="danger-full-access"`, and `approval_policy="never"`.
 OpenBot sends its own settings for each agent, so also select **Full access**
 and **Always allow** for the ChatGPT agent and choose `gpt-6.1-sol` there.
-Other uses of `xingchi-codex` retain their existing permissions and model choices.
+Other uses of `xingchi-codex` also default to Full access; explicit launcher
+permission overrides and model choices are retained.
 OpenBot and Codex both read `~/.agents/skills`; changes to that shared library
 are available to both without a separate copy or synchronization job.
 
@@ -338,9 +345,46 @@ to read the launcher override.
 
 ### Continue saved work with `/inherit` (recommended for session limits)
 
-Use `/inherit` when a conversation reaches `session_turn_limit_exceeded` or
-`session_request_limit_exceeded`, especially when `--continue` immediately
-hits the same error again.
+**Automatic inheritance is on by default in the interactive terminal launcher.**
+When an actual model request fails with `session_turn_limit_exceeded` or
+`session_request_limit_exceeded`, the launcher selects that exact stopped
+session, opens a fresh chat and submits its continuation prompt automatically.
+There is no picker, confirmation, or prompt to paste. The selected key group,
+launch directory and latest reported model are retained. This works with both
+installers and continues to work across successive session rollovers.
+
+The launcher uses invocation-local `SessionStart`, `UserPromptSubmit`,
+`PostModelRequest`, and `Interrupt` lifecycle hooks. Chat text and tool output
+cannot trigger a rollover. Ordinary completion and user interruption never
+request another conversation. Press Ctrl-C during the handoff delay to cancel;
+a new user prompt re-enables recovery. Existing configured lifecycle hooks are
+retained. Automatic mode enables hooks and passes
+`--dangerously-bypass-hook-trust` for that invocation, so **all enabled hooks
+can run without a separate trust review**. Set `XINGCHI_AUTO_INHERIT=0` before
+launching to disable automatic mode and its injected hooks.
+
+Each inherited chat has read-only, paginated access to its predecessor **and
+every recorded ancestor**, back to the original session. History pages include
+`availableSessionIds`; the history tool accepts `session_id` to read an earlier
+ancestor and `cursor` to continue through its full persisted history. Large
+turns also support summary and item views. The new model is instructed to
+recover the user's instructions, constraints, progress and remaining work from
+those pages. Access to the entire saved chain does not mean replaying every old
+message into the first request or fitting unlimited history into one context
+window. Parent links are stored locally under `~/.xingchi/inheritance/`; original
+transcripts remain untouched.
+
+The handoff has a short delay for history to finish persisting, and retries
+temporary history-read failures. Three consecutive fresh-session failures
+without a successful model request pause recovery rather than creating an
+endless restart loop. A successful request resets that counter. Quota or
+balance exhaustion, authentication errors, network outages, and unsaved or
+deleted history cannot be repaired by starting another session. Existing chats
+must be relaunched through the updated `xingchi-codex` to load this behavior;
+non-interactive `exec` runs are not automatically restarted.
+
+Manual `/inherit` remains available to choose a different saved session or
+continue after the old launcher has already closed:
 
 1. Start `xingchi-codex` in the same project directory as the saved session.
    Use `xingchi-codex --astra` if that work needs the Astra key.
@@ -359,7 +403,7 @@ the original chat used restricted permissions. Commands in the new chat run
 without sandboxing or command approval prompts; no `/permissions` step is needed.
 Both installers refresh the launcher and all its helpers in the PATH directory
 and keep a matching runtime copy under `~/.xingchi/bin` (`XINGCHI_HOME/bin` when
-customized). Ordinary, non-inherited chats retain their existing permissions.
+customized). Ordinary chats default to Full access and approval policy never.
 
 If the old chat is already closed, run `xingchi-codex /inherit` from that
 project directory to open the picker directly. For Astra, run
@@ -465,7 +509,8 @@ key group and command-line settings of the running launcher.
 The launcher starts a fresh chat, not a resume or a fork. Its first prompt
 contains the selected session ID, not its old turns. The new chat can read the
 source's saved turns and tool results on demand through a read-only tool scoped
-to the selected session. For manual use,
+to the selected session and its recorded ancestors. Other same-directory
+sessions cannot be selected through this tool. For manual use,
 `xingchi-codex --inherit-history <SESSION_ID>` prints the latest saved turn as
 JSON; pass its `nextCursor` to `--cursor` to keep reading.
 Listings and manual reads do not send a model request. History the new chat
@@ -475,9 +520,9 @@ Codex still exposes can be recovered; unsaved or deleted turns cannot.
 ### Session request or turn limits
 
 If Xingchi returns `session_request_limit_exceeded` or
-`session_turn_limit_exceeded`, type `/inherit` inside the current chat and
-choose the saved session. The picker does not send a model request. If you
-have already exited, run this from the same project directory:
+`session_turn_limit_exceeded`, an updated interactive `xingchi-codex` rolls over
+automatically. Manual `/inherit` is still available if automatic mode is
+disabled. If you have already exited, run this from the same project directory:
 
 ```sh
 xingchi-codex /inherit
@@ -490,7 +535,7 @@ instead of repeatedly forking the capped conversation.
 
 | Symptom | Cause / fix |
 | --- | --- |
-| `session_turn_limit_exceeded` or `session_request_limit_exceeded` | Use `/inherit`, select the saved session, and press Enter to continue in a fresh chat. From the shell, run `xingchi-codex /inherit` in the same directory. |
+| `session_turn_limit_exceeded` or `session_request_limit_exceeded` | The updated interactive launcher automatically inherits the exact stopped session. If automatic mode is disabled or the old chat has closed, use `xingchi-codex /inherit` in the same directory. |
 | `No connected db` | Something points Codex at an old LiteLLM proxy. Remove any `127.0.0.1:4010` base URL and restart Codex. |
 | `No models are available` | Rerun the installer to rebuild the catalog, then restart Codex. |
 | `/model` does not show newly discovered models | Rerun the installer to refresh both model lists, then restart `xingchi-codex` so the shared background server reloads the catalog. |
