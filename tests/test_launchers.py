@@ -269,8 +269,8 @@ class LauncherTests(unittest.TestCase):
     def test_repo_is_codex_only(self):
         self.assertEqual(sorted(p.name for p in (ROOT / "bin").iterdir()
                                 if p.name != "__pycache__"),
-                         ["xingchi", "xingchi-codex", "xingchi-codex-runner.py", "xingchi_conpty.py",
-                          "xingchi_history.py", "xingchi_tui.py"])
+                         ["xingchi", "xingchi-codex", "xingchi-codex-runner.py", "xingchi_auto.py",
+                          "xingchi_conpty.py", "xingchi_history.py", "xingchi_tui.py"])
         self.assertFalse((ROOT / "share").exists())
 
     def test_installers_match_direct_upstream(self):

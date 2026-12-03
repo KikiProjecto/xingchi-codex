@@ -32,6 +32,13 @@ class ShellAutoSmokeTests(auto_smoke.AutoSmokeTests):
             if not entry.is_file() or not node:
                 self.skipTest("Windows shell smoke needs a native Codex exe or npm's Node entry point")
             command = [node, str(entry)]
+        elif os.name != "nt":
+            entry = Path(real_codex).resolve()
+            if entry.suffix == ".js":
+                node = shutil.which("node", path=self.env["PATH"])
+                if not node:
+                    self.skipTest("POSIX shell smoke needs Node for npm's Codex entry point")
+                command = [str(Path(node).resolve()), str(entry)]
 
         guard = self.home / "guard"
         guard.mkdir(exist_ok=True)
