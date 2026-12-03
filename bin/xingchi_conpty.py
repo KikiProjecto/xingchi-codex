@@ -173,8 +173,18 @@ class WindowsChild:
                         self.write(b"\x03/quit\r")
                     except OSError:
                         pass
-                if self.dll.WaitForSingleObject(self.process, 2000) == 0x102:
-                    self.dll.TerminateProcess(self.process, 1)
+                result = self.dll.WaitForSingleObject(self.process, 2000)
+                if result == 0x102:
+                    terminated = self.dll.TerminateProcess(self.process, 1)
+                    error = c.get_last_error() if not terminated else 0
+                    # TerminateProcess is asynchronous. Retain the handles
+                    # until the owned process has released its files and cwd.
+                    result = self.dll.WaitForSingleObject(self.process, 5000)
+                    if result == 0x102:
+                        if not terminated:
+                            raise c.WinError(error)
+                        raise TimeoutError("Codex pseudo-console process did not terminate")
+                check(result == 0)
             self.dll.CloseHandle(self.process)
             self.process = None
         if self.console:

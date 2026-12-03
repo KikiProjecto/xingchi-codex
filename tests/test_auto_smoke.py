@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 from queue import Empty, Queue
+import re
 import shutil
 import subprocess
 import sys
@@ -12,6 +13,7 @@ import tempfile
 from threading import Thread
 from time import monotonic
 import unittest
+from unittest.mock import patch
 
 from test_smoke import _Handler, KEY
 from http.server import ThreadingHTTPServer
@@ -19,6 +21,98 @@ from http.server import ThreadingHTTPServer
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
 SESSION_LIMIT_CODES = ("session_turn_limit_exceeded", "session_request_limit_exceeded")
+
+
+class TerminalQueryReplies:
+    """Answer complete terminal queries once, retaining only a bounded tail."""
+
+    BUFFER_LIMIT = 32
+    REPLIES = {
+        b"\x1b[6n": b"\x1b[1;1R",
+        b"\x1b[c": b"\x1b[?1;2c",
+        b"\x1b[?u": b"\x1b[?0u",
+        b"\x1b[?1007$p": b"\x1b[?1007;2$y",
+        b"\x1b]11;?\x07": b"\x1b]11;rgb:0000/0000/0000\x1b\\",
+        b"\x1b]11;?\x1b\\": b"\x1b]11;rgb:0000/0000/0000\x1b\\",
+    }
+    QUERIES = re.compile(b"|".join(re.escape(query) for query in REPLIES))
+
+    def __init__(self):
+        self.pending = b""
+
+    def feed(self, data):
+        pending = self.pending + data
+        replies = []
+        end = 0
+        for match in self.QUERIES.finditer(pending):
+            replies.append(self.REPLIES[match[0]])
+            end = match.end()
+        self.pending = pending[end:][-self.BUFFER_LIMIT:]
+        return replies
+
+
+class TerminalQueryRepliesTests(unittest.TestCase):
+    CASES = (
+        (b"\x1b[6n", b"\x1b[1;1R"),
+        (b"\x1b[c", b"\x1b[?1;2c"),
+        (b"\x1b[?u", b"\x1b[?0u"),
+        (b"\x1b[?1007$p", b"\x1b[?1007;2$y"),
+        (b"\x1b]11;?\x07", b"\x1b]11;rgb:0000/0000/0000\x1b\\"),
+        (b"\x1b]11;?\x1b\\", b"\x1b]11;rgb:0000/0000/0000\x1b\\"),
+    )
+
+    def test_every_query_split_position(self):
+        for query, reply in self.CASES:
+            for split in range(len(query) + 1):
+                with self.subTest(query=query, split=split):
+                    parser = TerminalQueryReplies()
+                    complete = split == len(query)
+                    self.assertEqual(parser.feed(b"output" + query[:split]), [reply] if complete else [])
+                    self.assertEqual(parser.feed(query[split:] + b"redraw"), [] if complete else [reply])
+                    self.assertEqual(parser.feed(b""), [])
+
+    def test_bytewise_queries(self):
+        parser = TerminalQueryReplies()
+        replies = []
+        for byte in b"output" + b"".join(query for query, _ in self.CASES):
+            replies.extend(parser.feed(bytes([byte])))
+        self.assertEqual(replies, [reply for _, reply in self.CASES])
+
+    def test_coalesced_queries_preserve_order_and_duplicates(self):
+        parser = TerminalQueryReplies()
+        cases = (*reversed(self.CASES), self.CASES[0], self.CASES[0])
+        data = b"redraw".join(query for query, _ in cases)
+        self.assertEqual(parser.feed(data), [reply for _, reply in cases])
+        self.assertEqual(parser.feed(b"more output"), [])
+
+    def test_completed_queries_are_not_replied_to_again(self):
+        parser = TerminalQueryReplies()
+        for query, reply in self.CASES:
+            with self.subTest(query=query):
+                self.assertEqual(parser.feed(query + b"tail"), [reply])
+                self.assertEqual(parser.feed(b""), [])
+                self.assertEqual(parser.feed(b"redraw"), [])
+                self.assertEqual(parser.feed(query), [reply])
+
+    def test_unknown_and_unterminated_queries_are_ignored(self):
+        parser = TerminalQueryReplies()
+        for data in (b"plain output", b"\x1b[5n", b"\x1b[?1007h",
+                     b"\x1b]11;#ffffff\x07", b"\x1b]11;?", b"still unterminated"):
+            with self.subTest(data=data):
+                self.assertEqual(parser.feed(data), [])
+
+    def test_buffer_is_bounded_and_preserves_split_queries_after_noise(self):
+        for query, reply in self.CASES:
+            for split in range(1, len(query)):
+                with self.subTest(query=query, split=split):
+                    parser = TerminalQueryReplies()
+                    for _ in range(3):
+                        self.assertEqual(parser.feed(b"x" * 4096), [])
+                        self.assertLessEqual(len(parser.pending), parser.BUFFER_LIMIT)
+                    self.assertEqual(parser.feed(b"y" * 4096 + query[:split]), [])
+                    self.assertLessEqual(len(parser.pending), parser.BUFFER_LIMIT)
+                    self.assertEqual(parser.feed(query[split:]), [reply])
+                    self.assertEqual(parser.pending, b"")
 
 
 class AutoHandler(_Handler):
@@ -69,6 +163,14 @@ class AutoSmokeTests(unittest.TestCase):
                     "XINGCHI_BIN": str(self.home / "bin"), "TERM": "xterm-256color"}
         self.env.pop("XINGCHI_CODEX_BIN", None)
         self.env.pop("XINGCHI_INHERIT_EVENTS", None)
+        # The fixture emulates its own terminal, not the parent's terminal app.
+        for name in ("WT_SESSION", "WT_PROFILE_ID", "TERM_PROGRAM", "TERM_PROGRAM_VERSION",
+                     "COLORTERM", "ANSICON", "ConEmuANSI", "ConEmuPID", "NO_COLOR", "FORCE_COLOR"):
+            self.env.pop(name, None)
+        for name in ("APPDATA", "LOCALAPPDATA"):
+            directory = self.home / name.lower()
+            directory.mkdir()
+            self.env[name] = str(directory)
         if os.name == "nt":
             # Never allow a test failure to install packages in the real prefix.
             guard = self.home / "guard"
@@ -102,8 +204,8 @@ class AutoSmokeTests(unittest.TestCase):
                        "-c", "hooks.PostModelRequest=[]",
                        "Remember AUTOMATIC_ROOT_MARKER_381 and finish the work."],
                       self.env, self.home, os.terminal_size((140, 40)))
-        self.addCleanup(child.close)
         queue = Queue()
+        terminal_queries = TerminalQueryReplies()
 
         def read():
             try:
@@ -111,19 +213,51 @@ class AutoSmokeTests(unittest.TestCase):
                     queue.put(data)
             except OSError:
                 pass
-        Thread(target=read, daemon=True).start()
+            finally:
+                queue.put(None)
+
+        reader = Thread(target=read, daemon=True)
+
+        def close():
+            # Let the wrapper finish its own native-child shutdown before the
+            # temporary HOME is removed. Keep draining the console throughout.
+            try:
+                if child.poll() is None:
+                    child.write(b"\x03\x15/quit\r")
+                    deadline = monotonic() + 8
+                    while child.poll() is None and monotonic() < deadline:
+                        try:
+                            data = queue.get(timeout=0.05)
+                        except Empty:
+                            continue
+                        if data is None:
+                            break
+                        for reply in terminal_queries.feed(data):
+                            child.write(reply)
+            except OSError:
+                pass  # The child may finish between poll() and write().
+            finally:
+                try:
+                    child.close()
+                finally:
+                    if reader.ident is not None:
+                        reader.join(timeout=3)
+
+        self.addCleanup(close)
+        reader.start()
         output = bytearray()
-        deadline = monotonic() + 50
+        # Three native sessions include repeated cold PowerShell/Python hook
+        # startups on Windows. Keep the same rollover/history assertions while
+        # allowing those real processes to finish on a loaded Windows runner.
+        deadline = monotonic() + (120 if os.name == "nt" else 50)
         while monotonic() < deadline:
             try:
                 data = queue.get(timeout=0.1)
+                if data is None:
+                    break
                 output.extend(data)
-                if b"\x1b[6n" in data:
-                    child.write(b"\x1b[1;1R")
-                if b"\x1b[c" in data:
-                    child.write(b"\x1b[?1;2c")
-                if b"\x1b]11;?" in data:
-                    child.write(b"\x1b]11;rgb:0000/0000/0000\x1b\\")
+                for reply in terminal_queries.feed(data):
+                    child.write(reply)
             except Empty:
                 pass
             posts = [r for r in self.server.requests if r["method"] == "POST"]
@@ -147,7 +281,45 @@ class AutoSmokeTests(unittest.TestCase):
         self.assertIn("AUTOMATIC_ROOT_MARKER_381", final_posts[2]["body"].decode())
         self.assertIn("Smoke reply.", text)
         self.assertTrue(all(r["headers"].get("authorization") == "Bearer " + KEY for r in posts))
-        child.write(b"/quit\r")
+
+
+class AutoSmokeFixtureTests(unittest.TestCase):
+    def make_fixture(self):
+        fixture = AutoSmokeTests(
+            "test_installed_launcher_rolls_over_twice_and_reads_original_history_without_input"
+        )
+        self.addCleanup(fixture.doCleanups)
+        with patch(__name__ + ".ThreadingHTTPServer") as server, patch(__name__ + ".Thread"):
+            server.return_value.server_port = 12345
+            fixture.setUp()
+        return fixture
+
+    def test_appdata_directories_are_created_under_temporary_home(self):
+        inherited = {"PATH": os.defpath, "APPDATA": "parent-appdata",
+                     "LOCALAPPDATA": "parent-localappdata"}
+        with patch.dict(os.environ, inherited, clear=True):
+            fixture = self.make_fixture()
+            for name in ("APPDATA", "LOCALAPPDATA"):
+                with self.subTest(name=name):
+                    directory = fixture.home / name.lower()
+                    self.assertEqual(fixture.env[name], str(directory))
+                    self.assertTrue(directory.is_dir())
+                    self.assertEqual(os.environ[name], inherited[name])
+            self.assertEqual(fixture.env["TERM"], "xterm-256color")
+
+    def test_terminal_identity_and_color_overrides_are_not_inherited(self):
+        names = ("WT_SESSION", "WT_PROFILE_ID", "TERM_PROGRAM", "TERM_PROGRAM_VERSION",
+                 "COLORTERM", "ANSICON", "ConEmuANSI", "ConEmuPID", "NO_COLOR", "FORCE_COLOR")
+        inherited = {"PATH": os.defpath, "TERM": "parent-terminal",
+                     **{name: "parent-value" for name in names}}
+        with patch.dict(os.environ, inherited, clear=True):
+            fixture = self.make_fixture()
+            for name in names:
+                with self.subTest(name=name):
+                    self.assertNotIn(name, fixture.env)
+                    self.assertEqual(os.environ[name], inherited[name])
+            self.assertEqual(fixture.env["TERM"], "xterm-256color")
+            self.assertEqual(os.environ["TERM"], "parent-terminal")
 
 
 if __name__ == "__main__":

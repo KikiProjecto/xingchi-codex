@@ -3,8 +3,10 @@
 from pathlib import Path
 from io import StringIO
 import json
+import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from contextlib import contextmanager
 from unittest.mock import Mock, patch
@@ -16,6 +18,64 @@ from xingchi_history import inherited_launch_args, label, list_threads, pick_thr
 FIRST = "10000000-0000-0000-0000-000000000001"
 SECOND = "20000000-0000-0000-0000-000000000002"
 OTHER = "30000000-0000-0000-0000-000000000003"
+
+
+class LocalHistoryProcessTests(unittest.TestCase):
+    def run_history(self, *, stderr_size=0, failure=None):
+        server = textwrap.dedent(f"""\
+            import json, sys
+            sys.stderr.write('WARNING proceeding: could not create PATH aliases\\n')
+            sys.stderr.flush()
+            sys.stderr.buffer.write(b'x' * {stderr_size})
+            sys.stderr.buffer.write(b'\\n\\x1b[31mFINAL_DIAGNOSTIC_MARKER\\x1b[0m\\n')
+            sys.stderr.buffer.flush()
+            for line in sys.stdin:
+                message = json.loads(line)
+                if 'id' not in message:
+                    continue
+                if message['method'] == 'initialize':
+                    response = {{'result': {{'capabilities': {{}}}}}}
+                elif {failure!r} == 'close':
+                    break
+                elif {failure!r} == 'error':
+                    response = {{'error': {{'message': 'saved history unavailable'}}}}
+                else:
+                    response = {{'result': {{'thread': {{'id': {FIRST!r}}}}}}}
+                print(json.dumps(dict(response, id=message['id'])), flush=True)
+            """)
+        probe = textwrap.dedent(f"""\
+            import json, sys
+            sys.path.insert(0, {str(Path(__file__).resolve().parents[1] / 'bin')!r})
+            from xingchi_history import local_history
+            try:
+                with local_history([sys.executable, '-B', '-u', '-c', sys.argv[1]]) as request:
+                    result = request('thread/read', threadId={FIRST!r})
+            except RuntimeError as exc:
+                result = {{'error': str(exc)}}
+            print(json.dumps(result))
+            """)
+        result = subprocess.run([sys.executable, "-B", "-c", probe, server],
+                                capture_output=True, text=True, encoding="utf-8", timeout=25)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, "", "App-server stderr leaked into the caller's console")
+        return json.loads(result.stdout)
+
+    def test_startup_warning_does_not_leak_or_break_history_protocol(self):
+        self.assertEqual(self.run_history(), {"thread": {"id": FIRST}})
+
+    def test_large_stderr_cannot_block_history_protocol(self):
+        self.assertEqual(self.run_history(stderr_size=1024 * 1024), {"thread": {"id": FIRST}})
+
+    def test_protocol_failures_keep_only_bounded_safe_stderr_diagnostics(self):
+        for failure in ("close", "error"):
+            with self.subTest(failure=failure):
+                error = self.run_history(stderr_size=128 * 1024, failure=failure)["error"]
+                expected = "closed its history connection" if failure == "close" else "saved history unavailable"
+                self.assertIn(expected, error)
+                self.assertIn("FINAL_DIAGNOSTIC_MARKER", error)
+                self.assertNotIn("could not create PATH aliases", error, "Only the stderr tail is retained")
+                self.assertNotIn("\x1b", error)
+                self.assertLess(len(error), 4500)
 
 
 class InheritTests(unittest.TestCase):

@@ -481,6 +481,12 @@ class AutoInheritTests(unittest.TestCase):
                   for i, arg in enumerate(options[:-1]) if arg == "-c"}
         self.assertEqual(values["SessionStart"][0]["hooks"][0]["command"], "existing-hook")
         self.assertIn("--inherit-event", values["SessionStart"][1]["hooks"][0]["command"])
+        for event, handlers in values.items():
+            with self.subTest(event=event):
+                # The cap detector must survive cold shell/Python startup,
+                # while still bounding a genuinely stuck hook process.
+                self.assertEqual(handlers[-1]["hooks"][0]["timeout"],
+                                 3 if event == "Interrupt" else 10)
 
     def test_opt_out_does_not_add_hooks(self):
         with automatic_inheritance(Path("runner.py"), [], self.home,

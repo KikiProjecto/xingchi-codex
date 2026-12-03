@@ -32,7 +32,7 @@ class WindowsInheritSmokeTests(unittest.TestCase):
 
         for name in ("APPDATA", "LOCALAPPDATA"):
             directory = self.home / name.lower()
-            directory.mkdir()
+            directory.mkdir(exist_ok=True)
             self.env[name] = str(directory)
         self.install()
         launcher = self.home / "bin" / "xingchi-codex.cmd"

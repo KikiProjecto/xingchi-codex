@@ -10,6 +10,7 @@ from pathlib import Path
 from queue import Empty, Queue
 import subprocess
 import sys
+import tempfile
 from threading import Thread
 from time import monotonic
 from uuid import UUID
@@ -57,9 +58,21 @@ def history_sources(id_: str, cwd: Path) -> list[str]:
 
 @contextmanager
 def local_history(command: list[str], env: dict[str, str] | None = None):
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          encoding="utf-8", env=env) as process:
+    # App-server diagnostics must not bypass the foreground terminal renderer.
+    # A file cannot fill up like an undrained stderr pipe during initialization.
+    with tempfile.TemporaryFile() as diagnostics, subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=diagnostics,
+            encoding="utf-8", env=env) as process:
         responses = Queue()
+
+        def protocol_error(message):
+            diagnostics.seek(0, os.SEEK_END)
+            diagnostics.seek(max(0, diagnostics.tell() - 4096))
+            tail = diagnostics.read(4096).decode("utf-8", errors="replace")
+            # Errors can be rendered in the terminal too; strip control codes
+            # and collapse diagnostic lines instead of replaying terminal bytes.
+            tail = " ".join("".join(ch if ch.isprintable() else " " for ch in tail).split())
+            return RuntimeError(message + (f"; app-server stderr: {tail}" if tail else ""))
 
         def read_responses():
             try:
@@ -74,8 +87,12 @@ def local_history(command: list[str], env: dict[str, str] | None = None):
                 responses.put(None)
 
         def send(message):
-            process.stdin.write(json.dumps(message) + "\n")
-            process.stdin.flush()
+            try:
+                process.stdin.write(json.dumps(message) + "\n")
+                process.stdin.flush()
+            except OSError as exc:
+                raise protocol_error("Codex app-server closed its history connection "
+                                     f"({message['method']})") from exc
 
         request_id = 0
 
@@ -88,16 +105,16 @@ def local_history(command: list[str], env: dict[str, str] | None = None):
                 try:
                     response = responses.get(timeout=max(0, deadline - monotonic()))
                 except Empty:
-                    raise RuntimeError(f"Codex history query timed out ({method})") from None
+                    raise protocol_error(f"Codex history query timed out ({method})") from None
                 if response is None:
-                    raise RuntimeError(f"Codex app-server closed its history connection ({method})")
+                    raise protocol_error(f"Codex app-server closed its history connection ({method})")
                 if response.get("id") != request_id or "method" in response:
                     if monotonic() >= deadline:
-                        raise RuntimeError(f"Codex history query timed out ({method})")
+                        raise protocol_error(f"Codex history query timed out ({method})")
                     continue
                 if "error" in response:
                     error = response["error"].get("message", "unknown error")
-                    raise RuntimeError(f"Codex history query failed ({method}): {error}")
+                    raise protocol_error(f"Codex history query failed ({method}): {error}")
                 return response["result"]
 
         reader = Thread(target=read_responses, daemon=True)
@@ -107,7 +124,10 @@ def local_history(command: list[str], env: dict[str, str] | None = None):
             send({"method": "initialized"})
             yield request
         finally:
-            process.stdin.close()
+            try:
+                process.stdin.close()
+            except OSError:
+                pass  # Do not mask the protocol error with another broken pipe.
             try:
                 process.wait(timeout=2)
             except subprocess.TimeoutExpired:

@@ -63,7 +63,7 @@ class ShellAutoSmokeTests(auto_smoke.AutoSmokeTests):
         self.env["XINGCHI_TEST_PACKAGE_LOG"] = str(blocked)
         for name in ("APPDATA", "LOCALAPPDATA"):
             directory = self.home / name.lower()
-            directory.mkdir()
+            directory.mkdir(exist_ok=True)
             self.env[name] = str(directory)
         self.addCleanup(lambda: self.assertFalse(blocked.exists(), "a package manager was invoked"))
 

@@ -107,7 +107,10 @@ def hook_options(runner: Path, options: list[str], codex_home: Path) -> list[str
         existing = settings.get(event, [])
         if not isinstance(existing, list):
             raise ValueError(f"hooks.{event} must be a list")
-        handler = {"type": "command", "command": command, "commandWindows": windows, "timeout": 3}
+        # Include cold PowerShell/Python startup on Windows runners. Codex
+        # caps Interrupt hooks at three seconds; other events can use ten.
+        timeout = 3 if event == "Interrupt" else 10
+        handler = {"type": "command", "command": command, "commandWindows": windows, "timeout": timeout}
         # JSON objects are not TOML inline tables. Encode values recursively.
         value = [*existing, {"hooks": [handler]}]
         result.extend(["-c", "hooks." + event + "=" + toml_value(value)])
