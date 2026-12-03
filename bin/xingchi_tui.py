@@ -34,6 +34,39 @@ def terminal_report(key):
 
 def logical_key(key):
     """Recognize keys from terminals using Codex's enhanced keyboard mode."""
+    match = re.fullmatch(rb"\x1b\[([0-9;]*)_", key)
+    if match:
+        # Windows Terminal/ConPTY's Win32 input mode sends key records, not
+        # ordinary characters: Vk;Sc;Uc;Kd;Cs;Rc. Keep the original record
+        # when forwarding it, but decode its meaning for local commands.
+        fields = match[1].split(b";")
+        if len(fields) > 6:
+            return key
+        fields += [b""] * (6 - len(fields))
+        virtual, _, code, down, state, repeat = [
+            int(value) if value else default
+            for value, default in zip(fields, (0, 0, 0, 0, 0, 1))
+        ]
+        if not down or virtual in {16, 17, 18}:
+            return None  # Releases and modifier presses do not edit a draft.
+        if repeat != 1 or state & 3:
+            return key  # Preserve repeats and Alt combinations verbatim.
+        if state & 12:
+            if not state & 16 and 65 <= virtual <= 90:
+                return bytes([virtual & 31])
+            return key  # Modified Tab/Enter and Ctrl+Shift stay native.
+        if state & 16 and (code in {9, 13, 27} or not code):
+            return key  # Shift+Enter/Tab and modified navigation stay native.
+        functional = {8: b"\x7f", 9: b"\t", 13: b"\r", 27: b"\x1b",
+                      33: b"\x1b[5~", 34: b"\x1b[6~", 35: b"\x1b[F",
+                      36: b"\x1b[H", 37: b"\x1b[D", 38: b"\x1b[A",
+                      39: b"\x1b[C", 40: b"\x1b[B", 45: b"\x1b[2~",
+                      46: b"\x1b[3~"}
+        if virtual in functional:
+            return functional[virtual]
+        if 32 <= code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF:
+            return chr(code).encode("utf-8")
+        return key
     match = re.fullmatch(rb"\x1b\[(\d+)(?::(\d+)(?::\d+)?)?(?:;(\d+)(?::(\d+))?)?u", key)
     if not match:
         match = re.fullmatch(rb"\x1b\[1;1(?::(\d+))?([ABCDHF])", key)

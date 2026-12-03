@@ -99,6 +99,59 @@ class InheritTerminalTests(unittest.TestCase):
         self.assertEqual(menu.key(b"\x1b[13u", 10), "two")
         self.assertEqual(menu.key(b"\x1b[27u", 10), "cancel")
 
+    def test_win32_key_records_open_inherit_without_forwarding_enter(self):
+        composer = SlashInput()
+        keys = InputKeys()
+        sent = bytearray()
+        # Include the mode handshake, modifiers, releases, and split records
+        # seen in a real Windows Terminal/ConPTY session.
+        records = [b"\x1b[0;0;0;0;0;1_", b"\x1b[16;42;0;1;16;1_"]
+        for character in "/inherit":
+            virtual = 191 if character == "/" else ord(character.upper())
+            records.extend(f"\x1b[{virtual};0;{ord(character)};{down};0;1_".encode()
+                           for down in (1, 0))
+        raw = b"".join(records)
+        for start in range(0, len(raw), 7):
+            for key in keys.feed(raw[start:start + 7]):
+                data, selected = composer.feed(key)
+                sent.extend(data)
+                self.assertIsNone(selected)
+        self.assertEqual(bytes(sent), raw)
+        self.assertEqual(composer.candidate, b"/inherit")
+        self.assertEqual(composer.feed(b"\x1b[13;28;13;1;0;1_"), (b"\x15", ""))
+
+    def test_win32_navigation_controls_and_modified_enter(self):
+        composer = SlashInput()
+        composer.feed(b"\x1b[191;53;47;1;0;1_")
+        self.assertEqual(composer.feed(b"\x1b[40;80;0;1;0;1_", native_available=True), (b"", None))
+        self.assertFalse(composer.inherit_selected)
+        self.assertEqual(composer.feed(b"\x1b[38;72;0;1;0;1_", native_available=True,
+                                       native_first=True), (b"", None))
+        self.assertEqual(composer.feed(b"\x1b[13;28;13;1;0;1_"), (b"\x15", ""))
+        intent = ExitIntent()
+        self.assertTrue(intent.feed(b"\x1b[67;46;3;1;8;1_"))
+        self.assertFalse(intent.feed(b"\x1b[67;46;3;0;8;1_"))
+        for raw in (b"\x1b[13;28;13;1;16;1_", b"\x1b[13;28;13;1;8;1_",
+                    b"\x1b[65;30;97;1;2;1_", b"\x1b[65;30;97;1;0;3_"):
+            with self.subTest(raw=raw):
+                self.assertEqual(tui.logical_key(raw), raw)
+        self.assertEqual(tui.logical_key(b"\x1b[85;22;21;1;8;1_"), b"\x15")
+        self.assertEqual(tui.logical_key(b"\x1b[0;0;233;1;0;1_"), "é".encode())
+        surrogate = b"\x1b[0;0;55357;1;0;1_"
+        self.assertEqual(tui.logical_key(surrogate), surrogate)
+
+    def test_win32_modified_controls_do_not_select_or_cancel_inherit(self):
+        for raw in (b"\x1b[9;15;9;1;8;1_", b"\x1b[9;15;9;1;24;1_",
+                    b"\x1b[67;46;3;1;24;1_"):
+            with self.subTest(raw=raw):
+                composer = SlashInput()
+                composer.feed(b"/")
+                self.assertEqual(composer.feed(raw), (raw, None))
+                self.assertFalse(ExitIntent().feed(raw))
+                menu = SessionMenu()
+                menu.sessions = [{"id": "one"}]
+                self.assertIsNone(menu.key(raw, 10))
+
     def test_escape_sequences_and_utf8_survive_split_reads(self):
         keys = InputKeys()
         self.assertEqual(keys.feed(b"\x1b["), [])
