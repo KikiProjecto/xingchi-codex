@@ -43,7 +43,9 @@ class IntegrationTests(unittest.TestCase):
             integrations.configure(self.home, self.codex_home, self.xingchi_home)
             first = sorted(shared.glob("xingchi-*"))
             self.assertEqual(len(first), 1)
-            self.assertTrue(first[0].is_symlink())
+            # Unprivileged Windows uses the supported directory-junction
+            # fallback. Both kinds of alias must resolve to the original.
+            self.assertTrue(first[0].is_symlink() or (os.name == "nt" and first[0].is_dir()))
             self.assertEqual(first[0].resolve(), source.resolve())
 
             integrations.configure(self.home, self.codex_home, self.xingchi_home)

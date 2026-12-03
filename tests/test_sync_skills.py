@@ -68,7 +68,12 @@ class SyncSkillsTests(unittest.TestCase):
         external = self.root / "external"
         make_skill(source / "local", "local")
         make_skill(external / "external", "external")
-        (source / "linked").symlink_to(external, target_is_directory=True)
+        try:
+            (source / "linked").symlink_to(external, target_is_directory=True)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) in (5, 1314):
+                self.skipTest("Windows account lacks permission to create a symbolic link")
+            raise
 
         output = self.run_sync(source)
         self.assertTrue((output / "local" / "SKILL.md").is_file())
