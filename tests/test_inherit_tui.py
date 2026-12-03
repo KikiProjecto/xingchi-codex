@@ -4,7 +4,9 @@ from contextlib import ExitStack, nullcontext
 from io import BytesIO
 from pathlib import Path
 import os
+from queue import Queue
 import sys
+from threading import Event, Thread
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -322,26 +324,39 @@ class RecoveryExitTests(unittest.TestCase):
         session = "10000000-0000-0000-0000-000000000001"
 
         class Auto:
+            id = session
             model = "test-model"
             pending = None
             cancel_calls = 0
+            cancelled = False
+            cancelled_at = -1
 
             def new_child(self, source=None):
                 self.pending = session if source is None else None
+                self.cancelled = False
+                self.cancelled_at = -1
                 return "unused-test-event-directory"
 
             def cancel(self):
                 self.cancel_calls += 1
                 self.pending = None
+                self.cancelled = True
+                self.cancelled_at += 1
 
             def poll(self):
                 if self.pending and clock[0] >= 3:
                     selected, self.pending = self.pending, None
                     return selected
 
+            def can_handoff(self, selected):
+                return selected == self.id and not self.cancelled
+
         auto = Auto()
 
         class Events:
+            def put(self, event):
+                script.append(event)
+
             def get(self, timeout):
                 clock[0] += 0.25
                 if clock[0] > 5:
@@ -354,11 +369,12 @@ class RecoveryExitTests(unittest.TestCase):
                 return event
 
         class NoThread:
-            def __init__(self, *args, **kwargs):
-                pass
+            def __init__(self, target, args=(), **kwargs):
+                self.target, self.args = target, args
 
             def start(self):
-                pass
+                if self.target.__name__ == "prepare":
+                    self.target(*self.args)
 
         class Child:
             def __init__(self, command, env, cwd, size):
@@ -426,6 +442,252 @@ class RecoveryExitTests(unittest.TestCase):
                 self.assertEqual(auto.cancel_calls, 0)
                 self.assertEqual(len(children), 2)
                 fresh.assert_called_once()
+
+
+class AutomaticPreparationTests(unittest.TestCase):
+    def run_preparation(self, scenario, *, error=None):
+        """Block a real preparation worker while scripting only the UI events."""
+        session = "10000000-0000-0000-0000-000000000001"
+        other = "20000000-0000-0000-0000-000000000002"
+        clock, children, workers = [0.0], [], []
+        started, release, results = Event(), Event(), Queue()
+
+        class Auto:
+            id = session
+            model = "test-model"
+            pending = None
+            cancelled = False
+            cancelled_at = -1
+            resume = False
+            retry = Mock()
+
+            def new_child(self, source=None):
+                self.id = other if source else session
+                self.pending = None if source else session
+                self.cancelled, self.cancelled_at = False, -1
+                return "unused-test-event-directory"
+
+            def poll(self):
+                if self.resume:
+                    self.cancelled, self.resume = False, False
+                if self.pending and not self.cancelled:
+                    selected, self.pending = self.pending, None
+                    return selected
+
+            def can_handoff(self, selected):
+                return selected == self.id and not self.cancelled
+
+            def cancel(self):
+                self.cancelled = True
+                self.cancelled_at += 1
+                self.pending = None
+
+        class Child:
+            def __init__(self, command, env, cwd, size):
+                self.command, self.code = command, None
+                self.sent, self.close_calls = bytearray(), 0
+                children.append(self)
+
+            def write(self, data):
+                self.sent.extend(data)
+
+            def resize(self, size):
+                pass
+
+            def poll(self):
+                return self.code
+
+            def close(self):
+                self.close_calls += 1
+                self.code = 0
+
+        class Threads:
+            def __init__(self, target, args=(), **kwargs):
+                self.target, self.args = target, args
+
+            def start(self):
+                if self.target.__name__ == "prepare":
+                    worker = Thread(target=self.target, args=self.args, daemon=True)
+                    workers.append(worker)
+                    worker.start()
+                elif self.target.__name__ == "load_sessions":
+                    self.target(*self.args)
+
+        def prepare(selected, cwd, model=None):
+            if model is None:
+                return ["manual-command"]
+            started.set()
+            if not release.wait(timeout=5):
+                raise RuntimeError("test did not release preparation")
+            if error is not None:
+                raise error
+            return ["automatic-command"]
+
+        auto, fresh = Auto(), Mock(side_effect=prepare)
+        output = SimpleNamespace(buffer=BytesIO())
+        state = SimpleNamespace(session=session, other=other, auto=auto, children=children,
+                                started=started, release=release, results=results,
+                                fresh=fresh, output=output)
+        script = iter(scenario(state))
+
+        class Events:
+            def put(self, event):
+                results.put(event)
+
+            def get(self, timeout):
+                clock[0] += 0.25
+                try:
+                    return next(script)
+                except StopIteration:
+                    raise AssertionError("Relay exited the scripted scenario without EOF") from None
+
+        console = SimpleNamespace(WindowsChild=Child, raw_console=lambda: nullcontext())
+        try:
+            with ExitStack() as stack:
+                stack.enter_context(patch.dict(sys.modules, {"xingchi_conpty": console}))
+                stack.enter_context(patch.object(tui, "PosixChild", Child))
+                stack.enter_context(patch.object(tui, "Thread", Threads))
+                stack.enter_context(patch.object(tui, "Queue", Events))
+                stack.enter_context(patch.object(tui, "monotonic", lambda: clock[0]))
+                stack.enter_context(patch.object(tui.shutil, "get_terminal_size",
+                                                return_value=os.terminal_size((80, 24))))
+                stack.enter_context(patch.object(tui.sys, "stdout", output))
+                stack.enter_context(patch.object(tui, "list_threads", return_value=[
+                    {"id": other, "name": "Manual choice", "archived": False}]))
+                if os.name != "nt":
+                    stack.enter_context(patch("termios.tcgetattr", return_value=[]))
+                    stack.enter_context(patch("termios.tcsetattr"))
+                    stack.enter_context(patch("tty.setraw"))
+                    stack.enter_context(patch.object(tui.signal, "signal"))
+                    stack.enter_context(patch.object(tui.sys, "stdin", SimpleNamespace(fileno=lambda: 0)))
+                result = tui.run_tui(["initial-command"], {}, Path.cwd(), lambda: nullcontext(None),
+                                     fresh, auto=auto)
+                self.assertEqual(result, 0)
+        finally:
+            release.set()
+            for worker in workers:
+                worker.join(timeout=5)
+        self.assertTrue(all(not worker.is_alive() for worker in workers))
+
+    def test_cancellation_during_blocked_preparation_never_relaunches_after_new_prompt(self):
+        for key in (b"\x03", b"\x04", b"\x1b[99;5u", b"/quit\r", b"/exit\r"):
+            for error in (None, RuntimeError("history busy")):
+                with self.subTest(key=key, error=error):
+                    def scenario(state):
+                        yield "idle", None, None
+                        self.assertTrue(state.started.wait(timeout=5))
+                        yield "input", None, key
+                        self.assertTrue(state.auto.cancelled)
+                        state.auto.resume = True
+                        yield "input", None, b"new prompt\r"
+                        state.release.set()
+                        yield state.results.get(timeout=5)
+                        self.assertEqual(len(state.children), 1)
+                        self.assertEqual(state.children[0].close_calls, 0)
+                        state.auto.retry.assert_not_called()
+                        yield "eof", None, None
+                    self.run_preparation(scenario, error=error)
+
+    def test_successful_async_handoff_keeps_input_live_during_preparation(self):
+        def scenario(state):
+            yield "idle", None, None
+            self.assertTrue(state.started.wait(timeout=5))
+            yield "input", None, b"still responsive"
+            self.assertEqual(bytes(state.children[0].sent), b"still responsive")
+            self.assertEqual(state.children[0].close_calls, 0)
+            state.release.set()
+            yield state.results.get(timeout=5)
+            self.assertEqual(len(state.children), 2)
+            self.assertEqual(state.children[0].close_calls, 1)
+            self.assertEqual(state.children[1].command, ["automatic-command"])
+            state.fresh.assert_called_once_with(state.session, Path.cwd(), model="test-model")
+            yield "eof", None, None
+        self.run_preparation(scenario)
+
+    def test_exited_child_waits_for_pending_preparation(self):
+        def scenario(state):
+            yield "idle", None, None
+            self.assertTrue(state.started.wait(timeout=5))
+            state.children[0].code = 1
+            yield "exit", 1, None
+            for _ in range(6):
+                yield "idle", None, None
+            state.release.set()
+            yield state.results.get(timeout=5)
+            self.assertEqual(len(state.children), 2)
+            yield "eof", None, None
+        self.run_preparation(scenario)
+
+    def test_foreground_session_change_invalidates_prepared_handoff(self):
+        def scenario(state):
+            yield "idle", None, None
+            self.assertTrue(state.started.wait(timeout=5))
+            state.auto.id = state.other
+            state.release.set()
+            yield state.results.get(timeout=5)
+            self.assertEqual(len(state.children), 1)
+            self.assertEqual(state.children[0].close_calls, 0)
+            state.auto.retry.assert_not_called()
+            yield "eof", None, None
+        self.run_preparation(scenario)
+
+    def test_newer_success_in_same_session_invalidates_prepared_handoff(self):
+        for invalidate_while_blocked in (False, True):
+            with self.subTest(invalidate_while_blocked=invalidate_while_blocked):
+                def scenario(state):
+                    yield "idle", None, None
+                    self.assertTrue(state.started.wait(timeout=5))
+                    # A newer successful request revokes eligibility through
+                    # the public contract, without changing session or cancel state.
+                    state.auto.can_handoff = Mock(return_value=False)
+                    if invalidate_while_blocked:
+                        yield "idle", None, None
+                        state.auto.can_handoff.assert_called_with(state.session)
+                        # Later eligibility cannot revive the discarded token.
+                        state.auto.can_handoff.return_value = True
+                    state.release.set()
+                    yield state.results.get(timeout=5)
+                    self.assertEqual(state.auto.id, state.session)
+                    self.assertFalse(state.auto.cancelled)
+                    self.assertEqual(len(state.children), 1)
+                    self.assertEqual(state.children[0].close_calls, 0)
+                    state.auto.retry.assert_not_called()
+                    yield "eof", None, None
+                self.run_preparation(scenario)
+
+    def test_manual_session_switch_discards_old_automatic_result(self):
+        def scenario(state):
+            yield "idle", None, None
+            self.assertTrue(state.started.wait(timeout=5))
+            yield "input", None, b"/inherit\r"
+            yield state.results.get(timeout=5)  # Saved-session picker results.
+            yield "input", None, b"\r"
+            self.assertEqual(len(state.children), 2)
+            self.assertEqual(state.children[1].command, ["manual-command"])
+            state.release.set()
+            yield state.results.get(timeout=5)
+            self.assertEqual(len(state.children), 2)
+            self.assertEqual(state.children[1].close_calls, 0)
+            state.fresh.assert_any_call(state.other, Path.cwd())
+            yield "eof", None, None
+        self.run_preparation(scenario)
+
+    def test_preparation_error_preserves_child_and_uses_existing_retry_guard(self):
+        for retry_error in (None, RuntimeError("three-attempt retry guard")):
+            with self.subTest(retry_error=retry_error):
+                def scenario(state):
+                    yield "idle", None, None
+                    self.assertTrue(state.started.wait(timeout=5))
+                    state.auto.retry.side_effect = retry_error
+                    state.release.set()
+                    yield state.results.get(timeout=5)
+                    self.assertEqual(len(state.children), 1)
+                    self.assertEqual(state.children[0].close_calls, 0)
+                    state.auto.retry.assert_called_once_with(state.session)
+                    message = str(retry_error) if retry_error else "history busy"
+                    self.assertIn(message.encode(), state.output.buffer.getvalue())
+                    yield "eof", None, None
+                self.run_preparation(scenario, error=RuntimeError("history busy"))
 
 
 class CommandPopupScreenTests(unittest.TestCase):

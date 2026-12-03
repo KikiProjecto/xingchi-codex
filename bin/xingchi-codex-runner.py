@@ -95,6 +95,12 @@ def replace_model(options: list[str], model: str) -> list[str]:
     return [*result, "-m", model]
 
 
+def with_hook_options(args: list[str], hooks: list[str]) -> list[str]:
+    """Merged lifecycle hooks override earlier settings, before the prompt."""
+    boundary = args.index("--") if "--" in args else len(args)
+    return [*args[:boundary], *hooks, *args[boundary:]]
+
+
 def codex_command(args: list[str], model: str | None = None, group: str = "sol") -> list[str]:
     command = os.environ.get("XINGCHI_CODEX_BIN") or shutil.which("codex")
     if not command:
@@ -235,9 +241,9 @@ def run_codex(args: list[str]) -> int:
                     read_thread(request, id_, directory)
                 kept = replace_model(options, model) if model else options
                 fresh_args = inherited_launch_args(id_, directory, Path(__file__).resolve(), kept)
-                return codex_command([*hooks, *fresh_args], model=None if model else initial_model, group=group)
+                return codex_command(with_hook_options(fresh_args, hooks), model=None if model else initial_model, group=group)
 
-            command = codex_command([*hooks, *args], model=initial_model, group=group)
+            command = codex_command(with_hook_options(args, hooks), model=initial_model, group=group)
             return run_tui(command, tui_env, cwd, history_request, fresh_command, auto=auto, source=source)
     if os.name != "nt":
         os.execvpe(command[0], command, child_env)

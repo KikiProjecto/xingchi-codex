@@ -819,6 +819,11 @@ def run_tui(command, env, cwd, history_request, fresh_command, auto=None, source
     process_cwd = Path.cwd()
     last_auto_poll = 0.0
     exited_at = None
+    preparation = prepared = None
+
+    def cancel_preparation():
+        nonlocal preparation, prepared
+        preparation = prepared = None
 
     def write(data):
         if not data:
@@ -835,6 +840,7 @@ def run_tui(command, env, cwd, history_request, fresh_command, auto=None, source
 
     def start(command_, parent=None):
         nonlocal generation, exited_at
+        cancel_preparation()
         if os.name == "nt":
             from xingchi_conpty import WindowsChild
             backend = WindowsChild
@@ -880,12 +886,21 @@ def run_tui(command, env, cwd, history_request, fresh_command, auto=None, source
         except (OSError, RuntimeError, ValueError) as exc:
             events.put(("sessions_error", target, str(exc)))
 
+    def prepare(target, selected, model):
+        try:
+            next_command = fresh_command(selected, cwd, model=model)
+        except (OSError, RuntimeError, ValueError) as exc:
+            events.put(("auto_prepared", target, (None, exc)))
+        else:
+            events.put(("auto_prepared", target, (next_command, None)))
+
     def handle(key):
         nonlocal child, menu, composer, screen, renderer, exit_intent
         control_cancel = logical_key(key) in {b"\x03", b"\x04"}
         if auto and control_cancel:
             exit_intent.feed(key)
             auto.cancel()
+            cancel_preparation()
         if menu:
             if terminal_report(key):
                 child.write(key)
@@ -919,6 +934,7 @@ def run_tui(command, env, cwd, history_request, fresh_command, auto=None, source
                 if exit_intent.feed(forwarded, popup=bool(popup),
                                     native_command=selected[1] if selected else None):
                     auto.cancel()
+                    cancel_preparation()
             child.write(forwarded)
         if selector is not None:
             exit_intent.clear()
@@ -979,6 +995,9 @@ def run_tui(command, env, cwd, history_request, fresh_command, auto=None, source
                 elif kind == "sessions_error" and tag is menu:
                     menu.sessions, menu.error = [], data
                     draw()
+                elif kind == "auto_prepared":
+                    if tag == preparation and tag[0] == generation:
+                        prepared = data
                 elif kind == "resize" or (os.name == "nt" and shutil.get_terminal_size() != size):
                     size = shutil.get_terminal_size()
                     renderer.resize(size)
@@ -991,12 +1010,29 @@ def run_tui(command, env, cwd, history_request, fresh_command, auto=None, source
                     last_auto_poll = monotonic()
                     try:
                         selected = None if exit_intent.exiting else auto.poll()
-                        if selected:
+                        # Cancellation stays attached to this preparation even
+                        # if a newer user prompt has already resumed recovery.
+                        if preparation and (exit_intent.exiting or auto.cancelled
+                                            or auto.id != preparation[2]
+                                            or auto.cancelled_at != preparation[3]
+                                            or not auto.can_handoff(preparation[2])):
+                            cancel_preparation()
+                        if selected and preparation is None and auto.can_handoff(selected):
+                            preparation = (generation, object(), selected, auto.cancelled_at)
                             try:
-                                next_command = fresh_command(selected, cwd, model=auto.model)
+                                Thread(target=prepare, args=(preparation, selected, auto.model),
+                                       daemon=True).start()
                             except (OSError, RuntimeError, ValueError):
+                                cancel_preparation()
                                 auto.retry(selected)
                                 raise
+                        if preparation and prepared is not None:
+                            selected = preparation[2]
+                            next_command, error = prepared
+                            cancel_preparation()
+                            if error is not None:
+                                auto.retry(selected)
+                                raise error
                             child.close()
                             menu, composer, exit_intent = None, SlashInput(), ExitIntent()
                             renderer = TerminalRenderer(size)
@@ -1006,8 +1042,10 @@ def run_tui(command, env, cwd, history_request, fresh_command, auto=None, source
                                   "Session limit reached; automatically inheriting saved history…\r\n")
                             child = start(next_command, selected)
                     except (OSError, RuntimeError, ValueError) as exc:
+                        cancel_preparation()
                         write(f"\r\nAutomatic inheritance: {exc}\r\n")
-                    if child.poll() is not None and (exit_intent.exiting or not auto.pending):
+                    if child.poll() is not None and (exit_intent.exiting or
+                                                    (not auto.pending and preparation is None)):
                         if exit_intent.exiting:
                             return child.poll() or 0
                         if exited_at is None:

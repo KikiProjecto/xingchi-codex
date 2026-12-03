@@ -18,6 +18,7 @@ from http.server import ThreadingHTTPServer
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
+SESSION_LIMIT_CODES = ("session_turn_limit_exceeded", "session_request_limit_exceeded")
 
 
 class AutoHandler(_Handler):
@@ -26,8 +27,13 @@ class AutoHandler(_Handler):
             id_ = self.headers.get("session-id")
             if id_ not in self.server.ids:
                 self.server.ids.append(id_)
-            # Fail two different sessions. The third must still see the first.
+            # Each cap code must trigger its own unattended rollover. The
+            # third session must still be able to read the original history.
             self.server.limited_session = id_ if len(self.server.ids) <= 2 else ""
+            if len(self.server.ids) <= 2:
+                code = SESSION_LIMIT_CODES[len(self.server.ids) - 1]
+                self.server.session_limit_code = code
+                self.server.limit_failures[id_] = code
             if len(self.server.ids) == 3:
                 count = sum(r["method"] == "POST" and r["headers"].get("session-id") == id_
                             for r in self.server.requests)
@@ -49,6 +55,7 @@ class AutoSmokeTests(unittest.TestCase):
         (self.home / ".codex").mkdir()
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), AutoHandler)
         self.server.requests, self.server.ids = [], []
+        self.server.limit_failures = {}
         self.server.model_ids, self.server.astra_model_ids = ["gpt-6.1-sol"], ["gpt-6-astra"]
         self.server.complete_responses = True
         self.addCleanup(self.server.server_close)
@@ -92,6 +99,7 @@ class AutoSmokeTests(unittest.TestCase):
             from xingchi_tui import PosixChild as Child
         # A genuine pseudo-console exercises the same terminal wrapper as users.
         child = Child([*launcher, "-m", "gpt-6.1-sol", "--no-alt-screen",
+                       "-c", "hooks.PostModelRequest=[]",
                        "Remember AUTOMATIC_ROOT_MARKER_381 and finish the work."],
                       self.env, self.home, os.terminal_size((140, 40)))
         self.addCleanup(child.close)
@@ -125,7 +133,12 @@ class AutoSmokeTests(unittest.TestCase):
                 break
         text = output.decode("utf-8", errors="replace")
         self.assertEqual(len(self.server.ids), 3, text[-6000:])
+        self.assertEqual(self.server.limit_failures,
+                         dict(zip(self.server.ids[:2], SESSION_LIMIT_CODES)))
+        # ConPTY may coalesce redraws, so session IDs and returned cap codes
+        # prove both handoffs; transient terminal banners cannot be counted.
         self.assertIn("automatically inheriting", text)
+        self.assertNotIn("Inherit a saved session", text, "Automatic recovery must not open a picker")
         posts = [r for r in self.server.requests if r["method"] == "POST"]
         final_posts = [r for r in posts if r["headers"].get("session-id") == self.server.ids[2]]
         self.assertGreaterEqual(len(final_posts), 3, text[-6000:])

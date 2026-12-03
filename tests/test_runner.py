@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -17,6 +18,21 @@ FULL = "--dangerously-bypass-approvals-and-sandbox"
 
 
 class PermissionDefaultTests(unittest.TestCase):
+    def test_lifecycle_hooks_override_user_arrays_without_becoming_prompt_text(self):
+        explicit = ["-c", "hooks.PostModelRequest=[]"]
+        merged = ["-c", 'hooks.PostModelRequest=[{hooks=[{type="command",command="detector"}]}]']
+        for prompt in ([], ["--", "continue this task"]):
+            with self.subTest(prompt=prompt):
+                args = runner.with_hook_options([*explicit, *prompt], merged)
+                boundary = args.index("--") if "--" in args else len(args)
+                effective = {}
+                for index, arg in enumerate(args[:boundary - 1]):
+                    if arg == "-c":
+                        effective.update(tomllib.loads(args[index + 1])["hooks"])
+                self.assertEqual(effective["PostModelRequest"][0]["hooks"][0]["command"], "detector")
+                if prompt:
+                    self.assertEqual(args[boundary:], prompt)
+
     def test_rollover_replaces_the_launch_model_instead_of_repeating_it(self):
         for selected in (["-m", "old"], ["--model", "old"], ["--model=old"], ["-mold"],
                          ["-c", 'model="old"'], ["--config=model=old"]):

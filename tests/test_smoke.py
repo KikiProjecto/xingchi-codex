@@ -143,7 +143,7 @@ class _Handler(BaseHTTPRequestHandler):
         elif (self.command == "POST" and self.path == "/v1/responses"
               and self.headers.get("session-id") == getattr(self.server, "limited_session", "")):
             payload = json.dumps({"error": {
-                "code": "session_request_limit_exceeded",
+                "code": getattr(self.server, "session_limit_code", "session_request_limit_exceeded"),
                 "message": "This session has reached the limit of 100 requests. Please start a new session.",
                 "type": "invalid_request_error",
             }}).encode()

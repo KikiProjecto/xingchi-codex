@@ -51,7 +51,7 @@ def record_event():
     name = event.get("hook_event_name")
     if not id_ or name not in EVENTS:
         return
-    record = {key: event[key] for key in ("cwd", "model", "turn_id")
+    record = {key: event[key] for key in ("cwd", "model", "turn_id", "source")
               if isinstance(event.get(key), str)}
     record.update(session_id=id_, event=name, timestamp_ns=timestamp)
     if name == "PostModelRequest":
@@ -78,12 +78,27 @@ def hook_options(runner: Path, options: list[str], codex_home: Path) -> list[str
             settings.update(tomllib.loads(path.read_text(encoding="utf-8")).get("hooks", {}))
         except FileNotFoundError:
             pass
-    # Also retain explicit invocation-local hook arrays.
-    for index, arg in enumerate(options[:-1]):
+    # Also retain explicit invocation-local hook arrays in both CLI forms.
+    previous = iter(options)
+    for arg in previous:
         if arg in {"-c", "--config"}:
-            key, separator, value = options[index + 1].partition("=")
-            if separator and key.strip().startswith("hooks."):
-                settings.update(tomllib.loads(key + "=" + value).get("hooks", {}))
+            setting = next(previous, "")
+        elif arg.startswith("--config="):
+            setting = arg[len("--config="):]
+        elif arg.startswith("-c") and len(arg) > 2:
+            setting = arg[2:].removeprefix("=")
+        else:
+            continue
+        key, separator, _ = setting.partition("=")
+        key = key.strip()
+        if separator and (key == "hooks" or key.startswith("hooks.")):
+            value = tomllib.loads(setting).get("hooks", {})
+            if not isinstance(value, dict):
+                raise ValueError("hooks must be a table")
+            if key == "hooks":
+                settings = value
+            else:
+                settings.update(value)
     command = shlex.join([sys.executable, str(runner), "--inherit-event"])
     windows = "& " + " ".join("'" + value.replace("'", "''") + "'"
                                for value in [sys.executable, str(runner), "--inherit-event"])
@@ -127,6 +142,9 @@ class AutoInherit:
         self.latest_request = (-1, -1)
         self.candidate = None
         self.unbound = []
+        self.registered = set()
+        self.registration_at = -1
+        self.reserved = False
 
     def new_child(self, source=None):
         self.id, self.model, self.pending = None, None, None
@@ -139,9 +157,42 @@ class AutoInherit:
         self.latest_request = (-1, -1)
         self.candidate = None
         self.unbound.clear()
+        self.registered.clear()
+        self.registration_at = -1
+        self.reserved = False
         self.directory = self.root / uuid4().hex
         self.directory.mkdir(mode=0o700)
         return str(self.directory)
+
+    def register(self, record):
+        """Follow native foreground transitions without reviving stale chats."""
+        id_, timestamp = record["session_id"], record["timestamp_ns"]
+        initial = self.id is None
+        if not initial:
+            source = record.get("source")
+            if (id_ == self.id or timestamp <= self.registration_at
+                    or source not in {"startup", "clear", "resume", "fork"}
+                    or (id_ in self.registered and source != "resume")):
+                return
+        if initial and self.source and id_ != self.source:
+            try:
+                remember_parent(id_, self.source, self.cwd)
+            except (OSError, ValueError) as exc:
+                self.blocked = True
+                raise RuntimeError(f"could not preserve the history chain: {exc}") from exc
+        if not initial:
+            self.pending, self.candidate = None, None
+            self.cancelled, self.blocked = False, False
+            self.cancelled_at, self.submitted_at = -1, -1
+            self.latest_request = (-1, -1)
+            self.failures, self.retries = 0, 0
+            self.reserved = False
+            self.seen.clear()
+        self.id = id_
+        self.model = record.get("model") or (self.model if initial else None)
+        self.source = None
+        self.registered.add(id_)
+        self.registration_at = timestamp
 
     def poll(self, now=None):
         now = monotonic() if now is None else now
@@ -169,24 +220,20 @@ class AutoInherit:
             except (OSError, ValueError, TypeError):
                 continue
         records.sort(key=event_order)
-        if self.id is None:
-            # Registration can be published after a cap, even in a later poll.
-            # Bind once, then replay only this foreground session's events.
-            registration = next((r for r in records if r["event"] == "SessionStart"), None)
-            if registration is None:
-                self.unbound = records
-                return None
-            id_ = registration["session_id"]
-            if self.source and id_ != self.source:
-                try:
-                    remember_parent(id_, self.source, self.cwd)
-                except (OSError, ValueError) as exc:
-                    self.blocked = True
-                    raise RuntimeError(f"could not preserve the history chain: {exc}") from exc
-            self.id = id_
-            self.model = registration.get("model") or self.model
+        # SessionStart hooks can finish after their first request hook. Select
+        # the latest genuine foreground transition, then replay its events.
         for record in records:
-            if record["session_id"] != self.id or record["event"] == "SessionStart":
+            if record["event"] == "SessionStart":
+                self.register(record)
+        if self.id is None:
+            self.unbound = records
+            return None
+        for record in records:
+            if record["event"] == "SessionStart":
+                continue
+            if record["session_id"] != self.id:
+                if record["session_id"] not in self.registered:
+                    self.unbound.append(record)
                 continue
             if record["event"] == "UserPromptSubmit":
                 self.submitted_at = max(self.submitted_at, record["timestamp_ns"])
@@ -203,16 +250,23 @@ class AutoInherit:
                 self.model = record.get("model") or self.model
                 if record.get("status") == "completed":
                     self.failures, self.pending, self.blocked = 0, None, False
+                    self.reserved = False
                     self.candidate = None
                 elif record.get("status") == "cancelled":
                     self.candidate = None
                 elif record.get("status") == "failed" and record.get("limit") in (
                         "session_turn_limit_exceeded", "session_request_limit_exceeded"):
                     self.candidate = record
+                elif record.get("status") == "failed":
+                    self.pending, self.candidate = None, None
+                    if self.reserved:
+                        self.failures = max(0, self.failures - 1)
+                        self.reserved = False
         # A cap may publish before the genuinely newer submission that resumes
         # after Ctrl-C. Retain it until that submission arrives, or a later
         # completion/cancellation supersedes it; never resume a pre-cancel cap.
-        if self.candidate and not self.pending and not self.blocked and not self.cancelled:
+        if (self.candidate and not self.pending and not self.blocked
+                and not self.cancelled and not self.reserved):
             timestamp = self.candidate["timestamp_ns"]
             key = (self.id, self.candidate.get("turn_id"))
             if (timestamp > self.cancelled_at and key not in self.seen
@@ -228,8 +282,15 @@ class AutoInherit:
                 raise RuntimeError("three fresh sessions hit a limit before a successful request; "
                                    "automatic inheritance paused to avoid an endless restart loop")
             self.failures += 1
+            self.reserved = True
             return id_
         return None
+
+    def can_handoff(self, id_):
+        """A prepared command is usable only while this cap is still active."""
+        return bool(self.id == id_ and not self.cancelled and not self.blocked
+                    and self.candidate is not None
+                    and self.candidate["timestamp_ns"] > self.cancelled_at)
 
     def cancel(self, timestamp_ns=None):
         timestamp = perf_counter_ns() if timestamp_ns is None else timestamp_ns
@@ -239,11 +300,16 @@ class AutoInherit:
         if (self.cancelled or (self.candidate is not None
                               and self.candidate["timestamp_ns"] <= self.cancelled_at)):
             self.pending = None
+            if self.reserved:
+                self.failures = max(0, self.failures - 1)
+                self.reserved = False
 
     def retry(self, id_, now=None):
         """A busy history store must not silently abandon an otherwise valid cap."""
         self.retries += 1
-        self.failures = max(0, self.failures - 1)
+        if self.reserved:
+            self.failures = max(0, self.failures - 1)
+            self.reserved = False
         if self.retries >= 3:
             self.blocked = True
             raise RuntimeError("saved history could not be opened after three attempts; "

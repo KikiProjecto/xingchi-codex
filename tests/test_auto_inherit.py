@@ -91,6 +91,100 @@ class AutoInheritTests(unittest.TestCase):
         self.event(status="failed", error="session_turn_limit_exceeded", cwd=str(self.home / "other"))
         self.assertIsNone(self.auto.poll(now=10))
 
+    def test_new_foreground_session_replaces_old_pending_cap(self):
+        self.event("SessionStart", timestamp=100, source="startup")
+        self.failed(timestamp=200)
+        self.auto.poll(now=0)
+        self.event("SessionStart", id_=SECOND, timestamp=300, source="clear")
+        self.failed(id_=SECOND, timestamp=400)
+        self.assertIsNone(self.auto.poll(now=1))
+        self.assertEqual(self.auto.poll(now=2), SECOND)
+        self.assertEqual(self.auto.id, SECOND)
+
+    def test_prepared_handoff_is_invalid_after_a_newer_success(self):
+        self.event("SessionStart", timestamp=100)
+        self.failed(timestamp=200)
+        self.auto.poll(now=0)
+        self.assertEqual(self.auto.poll(now=1), FIRST)
+        self.assertTrue(self.auto.can_handoff(FIRST))
+        self.event(status="completed", timestamp=300)
+        self.auto.poll(now=2)
+        self.assertFalse(self.auto.can_handoff(FIRST))
+
+    def test_cancelled_preparation_does_not_spend_a_fresh_session_retry(self):
+        self.event("SessionStart", timestamp=100)
+        self.failed(timestamp=200)
+        self.auto.poll(now=0)
+        self.assertEqual(self.auto.poll(now=1), FIRST)
+        self.assertEqual(self.auto.failures, 1)
+        self.auto.cancel(timestamp_ns=300)
+        self.assertEqual(self.auto.failures, 0)
+        self.assertFalse(self.auto.can_handoff(FIRST))
+
+    def test_only_one_handoff_can_be_preparing_at_a_time(self):
+        self.event("SessionStart", timestamp=100)
+        self.failed(timestamp=200)
+        self.auto.poll(now=0)
+        self.assertEqual(self.auto.poll(now=1), FIRST)
+        self.failed(turn="new-cap", timestamp=300)
+        self.assertIsNone(self.auto.poll(now=2))
+        self.assertIsNone(self.auto.poll(now=20))
+        self.assertEqual(self.auto.failures, 1)
+
+    def test_newer_unrelated_failure_does_not_reuse_an_old_cap(self):
+        self.event("SessionStart", timestamp=100)
+        self.failed(timestamp=200)
+        self.auto.poll(now=0)
+        self.event(status="failed", error="insufficient_quota", timestamp=300)
+        self.assertIsNone(self.auto.poll(now=1))
+        self.assertIsNone(self.auto.pending)
+        self.assertFalse(self.auto.can_handoff(FIRST))
+
+    def test_new_session_cap_waits_for_late_foreground_registration(self):
+        self.event("SessionStart", timestamp=100, source="startup")
+        self.auto.poll(now=0)
+        self.failed(id_=SECOND, timestamp=200)
+        self.assertIsNone(self.auto.poll(now=1))
+        self.event("SessionStart", id_=SECOND, timestamp=300, source="clear")
+        self.assertIsNone(self.auto.poll(now=2))
+        self.assertEqual(self.auto.poll(now=3), SECOND)
+
+    def test_retired_startup_cannot_steal_focus_but_explicit_resume_can(self):
+        self.event("SessionStart", timestamp=100, source="startup")
+        self.event("SessionStart", id_=SECOND, timestamp=200, source="clear")
+        self.failed(id_=SECOND, timestamp=300)
+        self.auto.poll(now=0)
+        # Even a late-starting old startup hook must not revive a retired ID.
+        self.event("SessionStart", timestamp=400, source="startup")
+        self.assertEqual(self.auto.poll(now=1), SECOND)
+        self.event("SessionStart", timestamp=500, source="resume")
+        self.failed(timestamp=600)
+        self.assertIsNone(self.auto.poll(now=2))
+        self.assertEqual(self.auto.poll(now=3), FIRST)
+
+    def test_late_old_clear_registration_does_not_replace_newer_foreground(self):
+        self.event("SessionStart", timestamp=100, source="startup")
+        self.event("SessionStart", id_=THIRD, timestamp=300, source="clear")
+        self.auto.poll(now=0)
+        self.event("SessionStart", id_=SECOND, timestamp=200, source="clear")
+        self.failed(id_=THIRD, timestamp=400)
+        self.assertIsNone(self.auto.poll(now=1))
+        self.assertEqual(self.auto.poll(now=2), THIRD)
+
+    def test_hook_arrays_preserve_inline_cli_handlers(self):
+        codex_home = self.home / "codex"
+        codex_home.mkdir()
+        setting = 'hooks.PostModelRequest=[{hooks=[{type="command",command="user-hook"}]}]'
+        for args in (["-c", setting], ["--config", setting], ["--config=" + setting],
+                     ["-c" + setting], ["-c", 'hooks={PostModelRequest=[{hooks=[{type="command",command="user-hook"}]}]}']):
+            with self.subTest(args=args):
+                options = hook_options(ROOT / "bin/xingchi-codex-runner.py", args, codex_home)
+                values = [tomllib.loads(options[index + 1])["hooks"]["PostModelRequest"]
+                          for index, arg in enumerate(options[:-1])
+                          if arg == "-c" and options[index + 1].startswith("hooks.PostModelRequest=")]
+                self.assertEqual(values[0][0]["hooks"][0]["command"], "user-hook")
+                self.assertIn("--inherit-event", values[0][1]["hooks"][0]["command"])
+
     def test_repeated_rollovers_keep_entire_ancestry(self):
         for id_, parent in ((FIRST, None), (SECOND, FIRST), (THIRD, SECOND)):
             self.auto.new_child(parent)
