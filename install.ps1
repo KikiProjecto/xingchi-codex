@@ -63,13 +63,16 @@ if ($Help) {
     Write-Host 'Inside Codex, use /model to select a model and its available reasoning effort.'
     Write-Host 'Inside xingchi-codex, /inherit opens a session picker and continues in a fresh chat.'
     Write-Host 'Type / to select /inherit from the command list.'
+    Write-Host 'Automatic inheritance is enabled by default for session request/turn limits.'
+    Write-Host 'Ordinary chats default to Full access and approval policy never.'
+    Write-Host 'Automatic mode runs enabled lifecycle hooks without a separate trust review for this invocation.'
     Write-Host 'Continue saved work with /inherit (recommended for session limits):'
     Write-Host '  1. Launch xingchi-codex in the same project directory.'
     Write-Host '  2. Type /inherit and press Enter to open the session list.'
     Write-Host '  3. Use Up/Down or Page Up/Down; type a title or ID to filter. Esc cancels.'
     Write-Host '  4. Press Enter on a session; a fresh chat automatically reads saved history and continues the work.'
     Write-Host '/inherit automatically uses Full access and approval policy never (no command approval prompts).'
-    Write-Host 'Inherited commands run without sandboxing. Other chats keep their existing permissions.'
+    Write-Host 'Inherited commands run without sandboxing. Ordinary chats default to Full access and approval policy never.'
     Write-Host "Runtime files are also refreshed in $(Join-Path $XDir 'bin')."
     Write-Host 'Why /inherit over --continue: a fresh conversation reads saved history on demand.'
     Write-Host '--continue forks the saved conversation; copied history can still hit a turn limit.'
@@ -105,6 +108,20 @@ function Test-PythonExe($exe) {
     }
 }
 
+function Get-CodexVersion {
+    # Windows PowerShell turns native stderr warnings into terminating errors
+    # under Stop, even with 2>$null. A valid CLI must not trigger npm reinstall.
+    $PreviousErrorAction = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $VersionText = (& codex --version 2>$null | Out-String).Trim()
+        if ($LASTEXITCODE -eq 0) { return $VersionText }
+        return ''
+    } finally {
+        $ErrorActionPreference = $PreviousErrorAction
+    }
+}
+
 function Protect-UserFile($Path) {
     $acl = New-Object System.Security.AccessControl.FileSecurity
     $acl.SetAccessRuleProtection($true, $false)
@@ -118,7 +135,13 @@ function Protect-UserFile($Path) {
         $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, $rights, $allow)
         $acl.AddAccessRule($rule)
     }
-    Set-Acl -LiteralPath $Path -AclObject $acl
+    # Set-Acl can try to set audit information and require SeSecurityPrivilege.
+    # Apply only this access-control descriptor, without changing audit policy.
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        [System.IO.FileSystemAclExtensions]::SetAccessControl((Get-Item -LiteralPath $Path), $acl)
+    } else {
+        [System.IO.File]::SetAccessControl($Path, $acl)
+    }
 }
 
 $python = $null
@@ -193,7 +216,7 @@ Write-Host "`n[2/3] Codex CLI"
 $CliCompatible = $false
 if (Get-Command codex -ErrorAction SilentlyContinue) {
     try {
-        $CliVersion = (& codex --version 2>$null | Out-String).Trim()
+        $CliVersion = Get-CodexVersion
         if ($CliVersion) {
             & $python (Join-Path $SelfDir 'lib\config.py') check-cli $CliVersion
             $CliCompatible = ($LASTEXITCODE -eq 0)
@@ -201,7 +224,7 @@ if (Get-Command codex -ErrorAction SilentlyContinue) {
     } catch { $CliCompatible = $false }
 }
 if (-not $CliCompatible) {
-    Write-Host '  installing/updating @openai/codex (0.170.0 or newer required)...'
+    Write-Host '  installing/updating @openai/codex (0.173.0 or newer required)...'
     if (-not (Get-Command npm -ErrorAction SilentlyContinue) -and (Get-Command winget -ErrorAction SilentlyContinue)) {
         Write-Host '  installing Node.js...'
         winget install -e --id OpenJS.NodeJS.LTS --accept-source-agreements --accept-package-agreements --silent
@@ -223,7 +246,7 @@ if (-not $CliCompatible) {
 if (-not (Get-Command codex -ErrorAction SilentlyContinue)) {
     throw 'codex is not on PATH; add npm to PATH, then rerun the installer'
 }
-$CliVersion = (& codex --version 2>$null | Out-String).Trim()
+$CliVersion = Get-CodexVersion
 & $python (Join-Path $SelfDir 'lib\config.py') check-cli $CliVersion
 if ($LASTEXITCODE -ne 0) { throw 'Codex update did not install a compatible CLI' }
 
@@ -242,6 +265,7 @@ Copy-Item (Join-Path $SelfDir 'bin\xingchi-codex-runner.py') $runnerPath -Force
 Copy-Item (Join-Path $SelfDir 'bin\xingchi_history.py') (Join-Path $Bin 'xingchi_history.py') -Force
 Copy-Item (Join-Path $SelfDir 'bin\xingchi_tui.py') (Join-Path $Bin 'xingchi_tui.py') -Force
 Copy-Item (Join-Path $SelfDir 'bin\xingchi_conpty.py') (Join-Path $Bin 'xingchi_conpty.py') -Force
+Copy-Item (Join-Path $SelfDir 'bin\xingchi_auto.py') (Join-Path $Bin 'xingchi_auto.py') -Force
 
 # Single-quoted here-strings: nothing here is expanded by PowerShell. Values are
 # filled in below with literal .Replace() calls, and no API key is embedded.
@@ -286,7 +310,7 @@ $statusCmd = $statusCmd.Replace('__BASE_URL__', $BaseUrl).Replace('__KEY_FILE__'
 $RuntimeBin = Join-Path $XDir 'bin'
 if ([IO.Path]::GetFullPath($RuntimeBin).TrimEnd([char[]]'\/') -ne [IO.Path]::GetFullPath($Bin).TrimEnd([char[]]'\/')) {
     New-Item -ItemType Directory -Path $RuntimeBin -Force | Out-Null
-    foreach ($runtime in @('xingchi-codex.cmd', 'xingchi.cmd', 'xingchi-codex-runner.py', 'xingchi_history.py', 'xingchi_tui.py', 'xingchi_conpty.py')) {
+    foreach ($runtime in @('xingchi-codex.cmd', 'xingchi.cmd', 'xingchi-codex-runner.py', 'xingchi_history.py', 'xingchi_tui.py', 'xingchi_conpty.py', 'xingchi_auto.py')) {
         Copy-Item (Join-Path $Bin $runtime) (Join-Path $RuntimeBin $runtime) -Force
     }
 }
@@ -346,11 +370,13 @@ Write-Host '  2. Type /inherit and press Enter to open the session list.'
 Write-Host '  3. Use Up/Down or Page Up/Down; type a title or ID to filter. Esc cancels.'
 Write-Host '  4. Press Enter on a session; a fresh chat automatically reads saved history and continues the work.'
 Write-Host '/inherit automatically uses Full access and approval policy never (no command approval prompts).'
-Write-Host 'Inherited commands run without sandboxing. Other chats keep their existing permissions.'
+Write-Host 'Inherited commands run without sandboxing. Ordinary chats default to Full access and approval policy never.'
 Write-Host 'Why /inherit over --continue: a fresh conversation reads saved history on demand.'
 Write-Host '--continue forks the saved conversation; copied history can still hit a turn limit.'
 Write-Host 'If the old chat is closed: xingchi-codex /inherit (Astra: xingchi-codex --astra /inherit).'
 Write-Host 'After updating, exit any running Codex and relaunch xingchi-codex to load the update.'
 Write-Host 'The key group is selected at launch; /model never switches API keys.'
-Write-Host 'After session_request_limit_exceeded or session_turn_limit_exceeded: use /inherit.'
+Write-Host 'Session request/turn limits automatically inherit the stopped session and continue in a fresh chat.'
+Write-Host 'All persisted ancestor history stays accessible; Ctrl-C cancels a pending rollover.'
+Write-Host 'Set XINGCHI_AUTO_INHERIT=0 to disable automatic rollover.'
 Write-Host 'Check the setup with: xingchi'

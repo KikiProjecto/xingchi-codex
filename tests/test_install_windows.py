@@ -19,7 +19,9 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import textwrap
 import threading
 import tomllib
 import unittest
@@ -29,6 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 KEY = "win-test-key-abc123"
 ASTRA_KEY = "win-test-astra-key-xyz789"
 POWERSHELL = shutil.which("powershell") or shutil.which("pwsh")
+AUTOMATIC_HOOKS = {"SessionStart", "UserPromptSubmit", "PostModelRequest", "Interrupt"}
 
 try:
     import winreg
@@ -59,6 +62,65 @@ def _installer_code():
         if not line.lstrip().startswith("#")
     ]
     return os.linesep.join(kept)
+
+
+def _installed_interactive_launch(runner, home, env):
+    """Exercise installed imports and hooks without starting a real model CLI.
+
+    Only terminal detection and the terminal driver are replaced. The installed
+    runner builds its real command, registers its hooks, and runs each hook's
+    event entry point in an isolated subprocess.
+    """
+    probe = textwrap.dedent("""\
+        import importlib.util, json, os, subprocess, sys, tomllib
+        from pathlib import Path
+        from unittest.mock import patch
+
+        path = Path(sys.argv[1])
+        sys.path.insert(0, str(path.parent))
+        spec = importlib.util.spec_from_file_location('installed_runner', path)
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        captured = {}
+
+        def terminal(command, env, cwd, history_request, fresh_command, **kwargs):
+            hooks = {}
+            for index, option in enumerate(command[:-1]):
+                if option == '-c' and command[index + 1].startswith('hooks.'):
+                    hooks.update(tomllib.loads(command[index + 1])['hooks'])
+            captured.update(command=command, automatic=kwargs.get('auto') is not None,
+                            hooks=hooks, cwd=str(cwd))
+            events = Path(env['XINGCHI_INHERIT_EVENTS'])
+            for name in ('SessionStart', 'UserPromptSubmit', 'PostModelRequest', 'Interrupt'):
+                event = {'hook_event_name': name, 'cwd': str(cwd),
+                         'session_id': '11111111-1111-4111-8111-111111111111',
+                         'status': 'failed', 'error': 'session_turn_limit_exceeded'}
+                result = subprocess.run([sys.executable, str(path), '--inherit-event'],
+                                        input=json.dumps(event), env=env,
+                                        capture_output=True, text=True, timeout=10)
+                if result.returncode:
+                    raise RuntimeError(result.stdout + result.stderr)
+            captured['events'] = [json.loads(item.read_text(encoding='utf-8'))
+                                  for item in events.glob('*.json')]
+            return 0
+
+        with patch.object(runner.sys.stdin, 'isatty', return_value=True), \\
+             patch.object(runner.sys.stdout, 'isatty', return_value=True), \\
+             patch.object(runner, 'run_tui', side_effect=terminal):
+            status = runner.run_codex([])
+        print(json.dumps(dict(captured, status=status)))
+    """)
+    probe_env = {**env, "XINGCHI_AUTO_INHERIT": "1",
+                 # The terminal probe captures this command without executing it.
+                 "XINGCHI_CODEX_BIN": str(Path(home) / "capture-only.exe")}
+    probe_env.pop("XINGCHI_INHERIT_EVENTS", None)
+    result = subprocess.run(
+        [sys.executable, "-c", probe, str(runner)], cwd=home, env=probe_env,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=40,
+    )
+    if result.returncode:
+        raise AssertionError("installed runner probe failed\n" + result.stdout + result.stderr)
+    return json.loads(result.stdout)
 
 
 class _ModelsHandler(BaseHTTPRequestHandler):
@@ -132,13 +194,13 @@ class InstallerSourceTests(unittest.TestCase):
 
     def test_installer_refreshes_every_inherit_helper(self):
         code = _installer_code()
-        for name in ("xingchi_history.py", "xingchi_tui.py", "xingchi_conpty.py"):
+        for name in ("xingchi_history.py", "xingchi_tui.py", "xingchi_conpty.py", "xingchi_auto.py"):
             self.assertIn(f"Copy-Item (Join-Path $SelfDir 'bin\\{name}') "
                           f"(Join-Path $Bin '{name}') -Force", code)
         self.assertIn("$RuntimeBin = Join-Path $XDir 'bin'", code)
         self.assertIn('Copy-Item (Join-Path $Bin $runtime) (Join-Path $RuntimeBin $runtime) -Force', code)
         for name in ('xingchi-codex.cmd', 'xingchi.cmd', 'xingchi-codex-runner.py',
-                     'xingchi_history.py', 'xingchi_tui.py', 'xingchi_conpty.py'):
+                     'xingchi_history.py', 'xingchi_tui.py', 'xingchi_conpty.py', 'xingchi_auto.py'):
             self.assertIn("'" + name + "'", code)
 
 
@@ -160,7 +222,7 @@ class PowerShellModuleTests(unittest.TestCase):
                 encoding="utf-8",
             )
             result = subprocess.run(
-                [POWERSHELL, "-NoLogo", "-NoProfile", "-Command",
+                [POWERSHELL, "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
                  "$ErrorActionPreference='Stop'; "
                  "Remove-Module Microsoft.PowerShell.Security -ErrorAction SilentlyContinue; "
                  "$env:PSModulePath=$env:XINGCHI_TEST_MODULE_ROOT+"
@@ -189,6 +251,8 @@ class WindowsInstallTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.home = Path(self.directory.name)
+        for name in (".codex", "appdata", "localappdata"):
+            (self.home / name).mkdir()
 
         self.server = HTTPServer(("127.0.0.1", 0), _ModelsHandler)
         self.server.requests = []
@@ -204,16 +268,26 @@ class WindowsInstallTests(unittest.TestCase):
         fake_bin.mkdir()
         (fake_bin / "codex.cmd").write_text(
             '@echo off\nif "%~1"=="--version" (\n'
-            '  echo codex-cli 0.170.0\n  exit /b 0\n)\n'
+            '  if defined XINGCHI_TEST_CODEX_WARNING echo benign test warning 1>&2\n'
+            '  echo codex-cli 0.173.0\n  exit /b 0\n)\n'
             'echo %*>"%XINGCHI_TEST_ARGS%"\n'
             'echo %XINGCHI_API_KEY%>"%XINGCHI_TEST_KEY%"\nexit /b 3\n'
         )
+        # Fail closed if version detection regresses: never invoke the real
+        # package manager, even when an installer incorrectly attempts an update.
+        for name in ("npm", "winget"):
+            (fake_bin / (name + ".cmd")).write_text(
+                '@echo off\necho %*>"%XINGCHI_TEST_FORBIDDEN_INSTALL%"\n'
+                'echo Unexpected package installation in isolated test 1>&2\nexit /b 91\n'
+            )
 
         self.env = dict(os.environ)
         self.env.update(
             {
                 "USERPROFILE": str(self.home),
                 "HOME": str(self.home),
+                "APPDATA": str(self.home / "appdata"),
+                "LOCALAPPDATA": str(self.home / "localappdata"),
                 "CODEX_HOME": str(self.home / ".codex"),
                 "XINGCHI_HOME": str(self.home / ".xingchi"),
                 "XINGCHI_BIN": str(self.home / "bin"),
@@ -223,11 +297,15 @@ class WindowsInstallTests(unittest.TestCase):
                 "XINGCHI_UPSTREAM": self.base_url,
                 # Never touch the developer's real PATH from a test.
                 "XINGCHI_NO_PATH": "1",
+                "XINGCHI_SKIP_INTEGRATIONS": "1",
                 "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
                 "XINGCHI_TEST_ARGS": str(self.home / "args.txt"),
                 "XINGCHI_TEST_KEY": str(self.home / "selected-key.txt"),
+                "XINGCHI_TEST_FORBIDDEN_INSTALL": str(self.home / "forbidden-install.txt"),
             }
         )
+        for name in ("XINGCHI_CODEX_BIN", "XINGCHI_INHERIT_EVENTS", "XINGCHI_TEST_CODEX_WARNING"):
+            self.env.pop(name, None)
         self._result = None
 
     def install(self):
@@ -255,6 +333,8 @@ class WindowsInstallTests(unittest.TestCase):
             "installer failed\nstdout:\n%s\nstderr:\n%s"
             % (self._result.stdout, self._result.stderr),
         )
+        self.assertFalse((self.home / "forbidden-install.txt").exists(),
+                         "installer attempted a package-manager update")
         return self._result
 
     def test_key_never_lands_in_base_url(self):
@@ -296,6 +376,8 @@ class WindowsInstallTests(unittest.TestCase):
         self.assertIn("model_catalog_json = " + json.dumps(str(catalog_path), ensure_ascii=False), config)
         self.assertNotIn("model_reasoning_effort", config)
         settings = tomllib.loads(config)
+        self.assertEqual(settings["sandbox_mode"], "danger-full-access")
+        self.assertEqual(settings["approval_policy"], "never")
         self.assertNotIn("XingchiAstra", settings["model_providers"])
         self.assertEqual(settings["model_providers"]["OpenAI"]["capabilities"]["remote_compaction"], "unsupported")
         self.assertEqual(settings["features"], {
@@ -320,7 +402,8 @@ class WindowsInstallTests(unittest.TestCase):
     def test_launchers_do_not_contain_the_key(self):
         target = self.home / "bin"
         target.mkdir()
-        payloads = ("xingchi-codex-runner.py", "xingchi_history.py", "xingchi_tui.py", "xingchi_conpty.py")
+        payloads = ("xingchi-codex-runner.py", "xingchi_history.py", "xingchi_tui.py",
+                    "xingchi_conpty.py", "xingchi_auto.py")
         for name in payloads:
             (target / name).write_text("# stale installation\n")
         self.install()
@@ -346,6 +429,33 @@ class WindowsInstallTests(unittest.TestCase):
                            ("xingchi-codex-runner.py", runner)):
             self.assertNotIn(KEY, text, "the API key leaked into %s" % name)
             self.assertNotIn(ASTRA_KEY, text, "the Astra key leaked into %s" % name)
+
+    def test_installed_runtimes_register_automatic_recovery_hooks(self):
+        self.install()
+        for directory in (self.home / "bin", self.home / ".xingchi/bin"):
+            with self.subTest(runtime=directory):
+                result = _installed_interactive_launch(
+                    directory / "xingchi-codex-runner.py", self.home, self.env,
+                )
+                self.assertEqual(result["status"], 0)
+                self.assertTrue(result["automatic"])
+                self.assertIn("--enable", result["command"])
+                self.assertIn("hooks", result["command"])
+                self.assertIn("--dangerously-bypass-hook-trust", result["command"])
+                self.assertEqual(set(result["hooks"]), AUTOMATIC_HOOKS)
+                for handlers in result["hooks"].values():
+                    hook = handlers[-1]["hooks"][0]
+                    self.assertIn(str(directory / "xingchi-codex-runner.py"), hook["commandWindows"])
+                    self.assertIn("--inherit-event", hook["command"])
+                self.assertEqual({event["event"] for event in result["events"]}, AUTOMATIC_HOOKS)
+                failure = next(event for event in result["events"] if event["event"] == "PostModelRequest")
+                self.assertEqual(failure["limit"], "session_turn_limit_exceeded")
+
+    def test_benign_cli_version_warning_does_not_trigger_npm_update(self):
+        self.env["XINGCHI_TEST_CODEX_WARNING"] = "1"
+        self.install()
+        self.assertFalse((self.home / "forbidden-install.txt").exists())
+        self.assertIn("Installation complete", self._result.stdout)
 
     def test_launcher_forwards_model_effort_and_exit_code(self):
         self.install()

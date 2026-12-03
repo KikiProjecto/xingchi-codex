@@ -46,13 +46,16 @@ After installation:
   /model                       choose model and reasoning effort in Codex
   /inherit                     open the saved-session picker inside the chat
 Type / to select /inherit from the command list.
+Automatic inheritance is enabled by default for session request/turn limits.
+Ordinary chats default to Full access and approval policy never.
+Automatic mode runs enabled lifecycle hooks without a separate trust review for this invocation.
 Continue saved work with /inherit (recommended for session limits):
   1. Launch xingchi-codex in the same project directory.
   2. Type /inherit and press Enter to open the session list.
   3. Use Up/Down or Page Up/Down; type a title or ID to filter. Esc cancels.
   4. Press Enter on a session; a fresh chat automatically reads saved history and continues the work.
 /inherit automatically uses Full access and approval policy never (no command approval prompts).
-Inherited commands run without sandboxing. Other chats keep their existing permissions.
+Inherited commands run without sandboxing. Ordinary chats default to Full access and approval policy never.
 Runtime files are also refreshed in $XDIR/bin.
 Why /inherit over --continue: a fresh conversation reads saved history on demand.
 --continue forks the saved conversation; copied history can still hit a turn limit.
@@ -184,7 +187,7 @@ fi
 if python3 "$SRC/lib/config.py" check-cli "$cli_version" >/dev/null 2>&1; then
   echo "  codex already installed: $cli_version"
 else
-  echo "  installing/updating @openai/codex (0.170.0 or newer required)..."
+  echo "  installing/updating @openai/codex (0.173.0 or newer required)..."
   if command -v npm >/dev/null 2>&1; then
     npm install -g @openai/codex || die "npm install -g @openai/codex failed"
   else
@@ -217,6 +220,7 @@ cp "$SRC/bin/xingchi-codex-runner.py" "$BIN/xingchi-codex-runner.py"
 cp "$SRC/bin/xingchi_history.py" "$BIN/xingchi_history.py"
 cp "$SRC/bin/xingchi_tui.py" "$BIN/xingchi_tui.py"
 cp "$SRC/bin/xingchi_conpty.py" "$BIN/xingchi_conpty.py"
+cp "$SRC/bin/xingchi_auto.py" "$BIN/xingchi_auto.py"
 chmod 755 "$BIN/xingchi-codex" "$BIN/xingchi" "$BIN/xingchi-codex-runner.py"
 echo "  installed $BIN/xingchi-codex"
 
@@ -224,7 +228,7 @@ echo "  installed $BIN/xingchi-codex"
 # Copy the complete helper set together so /inherit never uses stale modules.
 mkdir -p "$XDIR/bin"
 if [ "$(CDPATH= cd -- "$XDIR/bin" && pwd -P)" != "$(CDPATH= cd -- "$BIN" && pwd -P)" ]; then
-  for runtime in xingchi-codex xingchi xingchi-codex-runner.py xingchi_history.py xingchi_tui.py xingchi_conpty.py; do
+  for runtime in xingchi-codex xingchi xingchi-codex-runner.py xingchi_history.py xingchi_tui.py xingchi_conpty.py xingchi_auto.py; do
     cp "$BIN/$runtime" "$XDIR/bin/$runtime"
   done
 fi
@@ -303,13 +307,15 @@ echo '  2. Type /inherit and press Enter to open the session list.'
 echo '  3. Use Up/Down or Page Up/Down; type a title or ID to filter. Esc cancels.'
 echo '  4. Press Enter on a session; a fresh chat automatically reads saved history and continues the work.'
 echo '/inherit automatically uses Full access and approval policy never (no command approval prompts).'
-echo 'Inherited commands run without sandboxing. Other chats keep their existing permissions.'
+echo 'Inherited commands run without sandboxing. Ordinary chats default to Full access and approval policy never.'
 echo 'Why /inherit over --continue: a fresh conversation reads saved history on demand.'
 echo '--continue forks the saved conversation; copied history can still hit a turn limit.'
 echo 'If the old chat is closed: xingchi-codex /inherit (Astra: xingchi-codex --astra /inherit).'
 echo 'After updating, exit any running Codex and relaunch xingchi-codex to load the update.'
 echo 'The key group is selected at launch; /model never switches API keys.'
-echo 'After session_request_limit_exceeded or session_turn_limit_exceeded: use /inherit.'
+echo 'Session request/turn limits automatically inherit the stopped session and continue in a fresh chat.'
+echo 'All persisted ancestor history stays accessible; Ctrl-C cancels a pending rollover.'
+echo 'Set XINGCHI_AUTO_INHERIT=0 to disable automatic rollover.'
 echo "Check the setup with:"
 if command -v xingchi >/dev/null 2>&1; then
   echo "  xingchi"
