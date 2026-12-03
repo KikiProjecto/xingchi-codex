@@ -64,6 +64,78 @@ def _installer_code():
     return os.linesep.join(kept)
 
 
+def _assert_hook_runner(test, command, runner):
+    """Check the quoted PowerShell runner argument by canonical filesystem path."""
+    match = re.fullmatch(r"& '((?:[^']|'')+)' '((?:[^']|'')+)' '--inherit-event'", command)
+    test.assertIsNotNone(match, "hook must quote each PowerShell argument")
+    actual = Path(match.group(2).replace("''", "'"))
+    test.assertTrue(actual.is_absolute(), "hook runner must use an absolute path")
+    # Windows temporary paths may use DOS 8.3 aliases while the runner resolves
+    # __file__ to its long path before constructing these hook commands.
+    test.assertEqual(actual.resolve(strict=True), Path(runner).resolve(strict=True))
+
+
+class HookRunnerPathTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="xingchi-hook-path-")
+        self.addCleanup(directory.cleanup)
+        self.home = Path(directory.name) / "runner's home with spaces"
+        self.runners = [self.home / name / "xingchi-codex-runner.py"
+                        for name in ("bin", ".xingchi/bin")]
+        for runner in self.runners:
+            runner.parent.mkdir(parents=True)
+            runner.touch()
+
+    @staticmethod
+    def command(runner):
+        return "& 'python' '" + str(runner).replace("'", "''") + "' '--inherit-event'"
+
+    def test_accepts_exact_runner_with_spaces_and_apostrophes(self):
+        for runner in self.runners:
+            with self.subTest(runner=runner):
+                _assert_hook_runner(self, self.command(runner.resolve()), runner)
+
+    def test_rejects_other_installed_runner(self):
+        for expected, other in (self.runners, self.runners[::-1]):
+            with self.subTest(expected=expected):
+                with self.assertRaises(AssertionError):
+                    _assert_hook_runner(self, self.command(other), expected)
+
+    def test_rejects_broken_quoting_and_path_only_in_an_extra_argument(self):
+        runner, other = self.runners
+        commands = (
+            "& 'python' " + str(runner) + " '--inherit-event'",
+            "& 'python' '" + str(runner) + "' '--inherit-event'",
+            self.command(other) + " '" + str(runner).replace("'", "''") + "'",
+        )
+        for command in commands:
+            with self.subTest(command=command):
+                with self.assertRaises(AssertionError):
+                    _assert_hook_runner(self, command, runner)
+
+    @unittest.skipUnless(os.name == "nt", "DOS 8.3 aliases require Windows")
+    def test_accepts_equivalent_short_and_long_windows_paths(self):
+        import ctypes
+        from ctypes import wintypes
+
+        short_name = ctypes.WinDLL("kernel32", use_last_error=True).GetShortPathNameW
+        short_name.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+        short_name.restype = wintypes.DWORD
+        runner = self.runners[0].resolve(strict=True)
+        size = short_name(str(runner), None, 0)
+        self.assertGreater(size, 0, "GetShortPathNameW could not size the runner path")
+        buffer = ctypes.create_unicode_buffer(size)
+        written = short_name(str(runner), buffer, size)
+        self.assertGreater(written, 0, "GetShortPathNameW could not read the runner path")
+        self.assertLess(written, size)
+        alias = Path(buffer.value)
+        if alias == runner:
+            self.skipTest("the temporary filesystem does not supply DOS 8.3 aliases")
+        for actual, expected in ((runner, alias), (alias, runner)):
+            with self.subTest(actual=actual, expected=expected):
+                _assert_hook_runner(self, self.command(actual), expected)
+
+
 def _installed_interactive_launch(runner, home, env):
     """Exercise installed imports and hooks without starting a real model CLI.
 
@@ -445,7 +517,8 @@ class WindowsInstallTests(unittest.TestCase):
                 self.assertEqual(set(result["hooks"]), AUTOMATIC_HOOKS)
                 for handlers in result["hooks"].values():
                     hook = handlers[-1]["hooks"][0]
-                    self.assertIn(str(directory / "xingchi-codex-runner.py"), hook["commandWindows"])
+                    _assert_hook_runner(self, hook["commandWindows"],
+                                        directory / "xingchi-codex-runner.py")
                     self.assertIn("--inherit-event", hook["command"])
                 self.assertEqual({event["event"] for event in result["events"]}, AUTOMATIC_HOOKS)
                 failure = next(event for event in result["events"] if event["event"] == "PostModelRequest")

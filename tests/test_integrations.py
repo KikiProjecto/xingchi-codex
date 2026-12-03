@@ -22,6 +22,68 @@ def skill(path, name, body="content"):
     )
 
 
+@unittest.skipUnless(os.name == "nt", "directory junctions require Windows")
+class WindowsJunctionTests(unittest.TestCase):
+    def setUp(self):
+        import ctypes
+        from ctypes import wintypes
+
+        directory = tempfile.TemporaryDirectory(prefix="xingchi-junction-")
+        self.addCleanup(directory.cleanup)
+        self.home = Path(directory.name).resolve()
+        self.target = self.home / "target skill with spaces"
+        self.target.mkdir()
+        self.link = self.home / "xingchi-junction"
+        self.privilege_error = OSError(0, "symlink privilege not held", None, 1314)
+        self.assertEqual(self.privilege_error.winerror, 1314)
+
+        short_name = ctypes.WinDLL("kernel32", use_last_error=True).GetShortPathNameW
+        short_name.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+        short_name.restype = wintypes.DWORD
+        size = short_name(str(self.target), None, 0)
+        self.assertGreater(size, 0, "GetShortPathNameW could not size the target path")
+        buffer = ctypes.create_unicode_buffer(size)
+        written = short_name(str(self.target), buffer, size)
+        self.assertGreater(written, 0, "GetShortPathNameW could not read the target path")
+        self.assertLess(written, size)
+        self.short_target = Path(buffer.value)
+        if self.short_target == self.target:
+            self.skipTest("the temporary filesystem does not supply DOS 8.3 aliases")
+        self.assertTrue(self.short_target.samefile(self.target))
+
+    def test_junction_fallback_accepts_short_target_and_reuses_both_aliases(self):
+        with patch.object(Path, "symlink_to", autospec=True,
+                          side_effect=self.privilege_error) as symlink:
+            integrations.create_link(self.link, self.short_target)
+        symlink.assert_called_once_with(self.link, self.short_target, target_is_directory=True)
+        self.assertTrue(self.link.is_dir())
+        self.assertFalse(self.link.is_symlink(), "the fallback must create a real junction")
+        self.assertEqual(self.link.resolve(), self.target)
+        for target in (self.short_target, self.target):
+            with self.subTest(target=target):
+                self.assertEqual(integrations.find_existing_link(self.home, target), self.link)
+
+    def test_junction_fallback_rejects_successful_command_pointing_elsewhere(self):
+        other = self.home / "wrong target with spaces"
+        other.mkdir()
+        run = integrations.subprocess.run
+
+        def wrong_destination(*args, **kwargs):
+            kwargs["env"] = {**kwargs["env"], "XINGCHI_TARGET": str(other)}
+            result = run(*args, **kwargs)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result
+
+        with patch.object(Path, "symlink_to", autospec=True, side_effect=self.privilege_error), \
+             patch.object(integrations.subprocess, "run", side_effect=wrong_destination):
+            with self.assertRaisesRegex(OSError, "could not create directory junction"):
+                integrations.create_link(self.link, self.short_target)
+        self.assertTrue(self.link.is_dir())
+        self.assertFalse(self.link.is_symlink())
+        self.assertEqual(self.link.resolve(), other)
+        self.assertIsNone(integrations.find_existing_link(self.home, self.short_target))
+
+
 class IntegrationTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()

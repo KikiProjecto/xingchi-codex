@@ -12,6 +12,7 @@ import sys
 import tempfile
 from threading import Thread
 from time import monotonic
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -147,6 +148,24 @@ class AutoSmokeTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.home = Path(directory.name)
         (self.home / ".codex").mkdir()
+        # These tests exercise inheritance against a loopback provider, not
+        # online plugin installation. A startup marketplace clone can outlive
+        # Codex and keep index.lock open while Windows removes the test HOME.
+        # Seed the isolated config so both the TUI and history app-server
+        # inherit the same choice, including after either installer runs.
+        config = self.home / ".codex" / "config.toml"
+        config.write_text("[features]\nplugins = false\n", encoding="utf-8")
+
+        def assert_offline_plugins():
+            settings = tomllib.loads(config.read_text(encoding="utf-8"))
+            self.assertIs(settings["features"]["plugins"], False,
+                          "both installers must preserve the fixture's offline plugin setting")
+            self.assertFalse(
+                (config.parent / ".tmp" / "plugins.sync.lock").exists(),
+                "the isolated inheritance test attempted an online plugin sync",
+            )
+
+        self.addCleanup(assert_offline_plugins)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), AutoHandler)
         self.server.requests, self.server.ids = [], []
         self.server.limit_failures = {}
@@ -293,6 +312,13 @@ class AutoSmokeFixtureTests(unittest.TestCase):
             server.return_value.server_port = 12345
             fixture.setUp()
         return fixture
+
+    def test_optional_plugin_sync_is_disabled_in_temporary_config(self):
+        fixture = self.make_fixture()
+        config = fixture.home / ".codex" / "config.toml"
+        settings = tomllib.loads(config.read_text(encoding="utf-8"))
+        self.assertIs(settings["features"]["plugins"], False)
+        self.assertEqual(Path(fixture.env["CODEX_HOME"]), config.parent)
 
     def test_appdata_directories_are_created_under_temporary_home(self):
         inherited = {"PATH": os.defpath, "APPDATA": "parent-appdata",

@@ -190,7 +190,7 @@ def create_link(link, target):
             "-Path $env:XINGCHI_LINK -Target $env:XINGCHI_TARGET | Out-Null",
         ], env={**os.environ, "XINGCHI_LINK": str(link), "XINGCHI_TARGET": str(target)},
             capture_output=True, timeout=30)
-        if result.returncode or link.resolve() != target:
+        if result.returncode or link.resolve() != target.resolve():
             raise OSError(f"could not create directory junction: {link}") from exc
 
 

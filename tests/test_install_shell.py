@@ -18,7 +18,8 @@ import unittest
 from http.server import ThreadingHTTPServer
 
 from test_install_windows import (
-    ASTRA_KEY, AUTOMATIC_HOOKS, KEY, _ModelsHandler, _installed_interactive_launch,
+    ASTRA_KEY, AUTOMATIC_HOOKS, KEY, _ModelsHandler, _assert_hook_runner,
+    _installed_interactive_launch,
 )
 
 
@@ -247,7 +248,8 @@ class ShellInstallTests(unittest.TestCase):
                 for handlers in result["hooks"].values():
                     hook = handlers[-1]["hooks"][0]
                     self.assertIn("--inherit-event", hook["command"])
-                    self.assertIn(str(directory / "xingchi-codex-runner.py"), hook["commandWindows"])
+                    _assert_hook_runner(self, hook["commandWindows"],
+                                        directory / "xingchi-codex-runner.py")
                 self.assertEqual({event["event"] for event in result["events"]}, AUTOMATIC_HOOKS)
         self.assertEqual(config.read_bytes(), before, "launching must not persist invocation-local hooks")
         self._result = None
