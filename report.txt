@@ -1,0 +1,65 @@
+I found no evidence that the reviewed xingchi-codex wrapper secretly steals files or credentials. But I would not currently trust this setup with sensitive data. The verified concern is how much information and local authority the client gives an API gateway whose server-side practices remain unverified.
+
+I investigated the local source, installed helpers, selected non-secret configuration fields, and publicly accessible website assets. Two CaveCrew agents using GPT-6.1 Sol/max independently reviewed the client paths. This was a read-only investigation.
+
+1. Xingchi receives the working context sent to the model.
+
+   Your configured endpoint and environment overrides point to https://api.xingchiapi.com. The provider’s local name is "OpenAI", but that label does not establish who operates the endpoint or which upstream model handles a request. The runner explicitly configures Xingchi as the destination. Runner configuration (Downloads/xingchi-codex/bin/xingchi-codex-runner.py:217)
+
+   Prompts, code excerpts, and tool results included in model requests pass through that gateway. A gateway is therefore a data-handling trust boundary even when the local client is legitimate. It does not need a separate spyware program to receive sensitive information that enters the model’s context. citeturn312609search1
+
+   This does not mean the client automatically uploads your entire drive. I found no such routine in the inspected wrapper sources.
+2. Your current Full access settings greatly increase the consequences of an untrustworthy provider.
+
+   I verified these settings in your active configuration:
+
+   sandbox_mode = "danger-full-access"
+approval_policy = "never"
+
+   These allow broad file access, command execution, and network access without normal Codex approval prompts. They operate with your account’s existing permissions; they do not independently grant Windows administrator rights. citeturn985046search0
+
+   More significantly, the inheritance implementation removes restrictive sandbox/approval switches and adds the full-access bypass flag when launching the fresh session. Simply restricting the original session is therefore insufficient if rollover subsequently restores Full access. Inherited launch arguments (Downloads/xingchi-codex/bin/xingchi_history.py:259)
+
+   This matches the behavior you previously requested. Its security tradeoff is that malicious provider-supplied tool calls could have substantial local consequences.
+3. Automatic inheritance can disclose older conversation content without another confirmation.
+
+   The fresh session receives instructions to request saved history through read_saved_history. Returned pages become tool output, which can subsequently be included in model requests—the normal function-calling flow. citeturn312609search0
+
+   The implementation:
+   - Restricts this history tool to the selected inheritance chain and matching directory.
+   - Returns history pages when the model requests them.
+   - Has no enforced secret-redaction filter in that return path.
+
+   The prompt says “Do not disclose credentials,” but that instruction does not remove credentials already present in a returned transcript page. History response implementation (Downloads/xingchi-codex/bin/xingchi_history.py:330)
+
+   Consequently, secrets or private material stored in older conversations could reach the provider during continuation.
+4. The provider’s public disclosures leave important questions unanswered.
+
+   In the public website configuration I retrieved, I observed:
+
+   contact_info: ""
+doc_url: ""
+login_agreement_enabled: false
+four agreement documents with empty content_md
+
+   The frontend identifies itself as Sub2API-derived. Its public assets also include a PromptAuditView with configurable moderation endpoints and event-storage controls. These observations concern the website and its published assets. citeturn490679view0
+
+   They do not prove prompt auditing is enabled, that conversations are retained, or that data is being stolen. Administrative moderation functionality can have legitimate uses. However, I could not establish meaningful public commitments about retention, deletion, onward sharing, or who can access request content.
+5. The local wrapper checks were reassuring, within their scope.
+
+   In the reviewed installers, runner, history/recovery helpers, and integration module, I found no covert routine for harvesting browser credentials, uploading arbitrary personal files, or installing a hidden background uploader.
+
+   All five helper files in both installed runtime locations matched the reviewed repository copies: 10 of 10 matched.
+
+   This finding does not cover the complete native Codex binary, every downloaded dependency, every skill, or Xingchi’s server implementation.
+6. There are additional third-party execution and telemetry surfaces.
+
+   The integration module configures several MCP tools using unpinned packages or @latest, including browser and repository tools. That adds dependency and tool-provider trust beyond Xingchi. Integration definitions (Downloads/xingchi-codex/lib/integrations.py:197)
+
+   I also verified that some bundled skills explicitly instruct the agent to send telemetry. For example, the HyperFrames skill specifies a usage beacon and describes account-linked telemetry. That is declared third-party telemetry, and I found no evidence connecting it to Xingchi. The installers do not automatically install the repository’s entire skill bundle. Telemetry instruction (Downloads/xingchi-codex/skills/hyperframes/SKILL.md:8) · Bundle installation policy (Downloads/xingchi-codex/README.md:210)
+
+My recommendation is to use this service only with disposable or non-sensitive work until its operator provides verifiable data-handling commitments. For stronger local protection, permissions must remain restrictive across inheritance, and the process should run in an isolated environment without access to personal credentials. Any secrets already included in prompts or tool output should be treated as disclosed to the gateway.
+
+Whether Xingchi actually retains, shares, or misuses that data remains unknown. Establishing that would require credible operator disclosures, server-side evidence, or an independent service audit. Passing the installer tests does not answer those questions.
+
+No files or settings were changed. I made no authenticated API test calls and did not read key files, authentication files, or saved conversations
