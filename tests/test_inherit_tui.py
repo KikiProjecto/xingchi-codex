@@ -1,12 +1,18 @@
 """The terminal extension must never send /inherit to a capped model."""
 
+from contextlib import ExitStack, nullcontext
+from io import BytesIO
 from pathlib import Path
 import os
 import sys
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
-from xingchi_tui import InputKeys, SessionMenu, SlashInput, TerminalRenderer, TerminalScreen, interactive_options
+import xingchi_tui as tui
+from xingchi_tui import (ExitIntent, InputKeys, SessionMenu, SlashInput, TerminalRenderer,
+                         TerminalScreen, interactive_options, launch_directory)
 
 
 class InheritTerminalTests(unittest.TestCase):
@@ -130,6 +136,243 @@ class InheritTerminalTests(unittest.TestCase):
                          ["-m", "chosen-model", "-c", "model_reasoning_effort=high"])
         self.assertIsNone(interactive_options(["-m", "chosen-model", "exec", "do something"]))
         self.assertIsNone(interactive_options(["--help"]))
+
+
+class ExitIntentTests(unittest.TestCase):
+    def feed(self, intent, data):
+        return [intent.feed(key) for key in InputKeys().feed(data)]
+
+    def test_only_exact_submitted_exit_commands_cancel(self):
+        for command in (b"/quit", b"/exit", b"/quit  "):
+            with self.subTest(command=command):
+                intent = ExitIntent()
+                self.assertFalse(any(self.feed(intent, command)))
+                self.assertTrue(intent.feed(b"\r"))
+                self.assertTrue(intent.exiting)
+        for prompt in (b'Explain "/quit"', b'"/exit"', b" /quit", b"/quit later",
+                       b"/exit-code", b"Tell me about /quit and /exit"):
+            with self.subTest(prompt=prompt):
+                intent = ExitIntent()
+                self.assertFalse(any(self.feed(intent, prompt + b"\r")))
+                self.assertFalse(intent.exiting)
+
+    def test_pastes_are_one_opaque_draft_until_explicit_submission(self):
+        for text in (b'Explain "/quit"', b"example\n/exit", b"/quit\r/exit",
+                     b"literal \x03 and \x04", b"/exit\n"):
+            with self.subTest(text=text):
+                intent = ExitIntent()
+                self.assertFalse(intent.feed(b"\x1b[200~" + text + b"\x1b[201~"))
+                self.assertFalse(intent.feed(b"\r"))
+                self.assertFalse(intent.exiting)
+        intent = ExitIntent()
+        self.assertFalse(intent.feed(b"\x1b[200~/quit\x1b[201~"))
+        self.assertTrue(intent.feed(b"\r"), "Submitting an exact pasted command is explicit intent")
+
+    def test_draft_edits_do_not_leave_a_stale_exit_candidate(self):
+        intent = ExitIntent()
+        self.feed(intent, b"/quix\x7ft")
+        self.assertTrue(intent.feed(b"\r"))
+        intent = ExitIntent()
+        self.feed(intent, b"/quit\x01say ")
+        self.assertFalse(intent.feed(b"\r"))
+        intent = ExitIntent()
+        self.feed(intent, b"unfinished draft\x15/exit")
+        self.assertTrue(intent.feed(b"\r"))
+        intent = ExitIntent()
+        self.feed(intent, b"/quit extra\x01\x06\x06\x06\x06\x06\x15")
+        self.assertFalse(intent.feed(b"\r"), "Ctrl-U retains text after the cursor")
+
+    def test_unknown_composer_edits_do_not_guess_an_exit_command(self):
+        for edit in (b"\x1b[A", b"\x1b[B", b"\x1b[3;5~", b"\x17"):
+            with self.subTest(edit=edit):
+                intent = ExitIntent()
+                self.feed(intent, b"/quit")
+                self.assertFalse(intent.feed(edit))
+                self.assertFalse(intent.feed(b"\r"))
+                self.assertFalse(intent.exiting)
+
+    def test_terminal_reports_and_enhanced_key_releases_are_not_edits(self):
+        intent = ExitIntent()
+        self.feed(intent, b"/exit")
+        for report in (b"\x1b[1;2R", b"\x1b[?1;2c", b"\x1b]0;/quit\x07", b"\x1b[116;1:3u"):
+            self.assertFalse(intent.feed(report))
+        self.assertTrue(intent.feed(b"\x1b[13u"))
+
+    def test_native_command_popup_selection_and_tab_completion(self):
+        for key in (b"\r", b"\t"):
+            with self.subTest(key=key):
+                intent = ExitIntent()
+                self.feed(intent, b"/")
+                intent.feed(b"\x1b[B", popup=True)
+                cancelled = intent.feed(key, popup=True, native_command="/quit")
+                if key == b"\t":
+                    self.assertFalse(cancelled)
+                    cancelled = intent.feed(b"\r")
+                self.assertTrue(cancelled)
+        intent = ExitIntent()
+        self.feed(intent, b'Quote "/quit"')
+        self.assertFalse(intent.feed(b"\r", popup=True, native_command="/quit"))
+
+    def test_control_c_and_eot_cancel_without_becoming_sticky_exit_commands(self):
+        for key in (b"\x03", b"\x04", b"\x1b[99;5u", b"\x1b[100;5u",
+                    b"\x1b[3u", b"\x1b[4u"):
+            with self.subTest(key=key):
+                intent = ExitIntent()
+                self.feed(intent, b"draft")
+                self.assertTrue(intent.feed(key))
+                self.assertEqual(intent.text, "")
+                self.assertFalse(intent.exiting)
+
+
+class LaunchDirectoryTests(unittest.TestCase):
+    def test_cd_is_read_across_subcommands_and_session_selectors(self):
+        target = Path.cwd() / "selected project"
+        for args in (["resume", "--last", "-C", str(target)],
+                     ["resume", "saved-session", "--cd", str(target)],
+                     ["fork", "saved-session", "--cd=" + str(target)],
+                     ["agents", "-C", str(target)],
+                     ["-C" + str(target)], ["-C=" + str(target)]):
+            with self.subTest(args=args):
+                self.assertEqual(launch_directory(args), target.resolve())
+
+    def test_option_values_and_positional_prompts_remain_opaque(self):
+        cwd = Path.cwd().resolve()
+        target = cwd / "selected"
+        decoy = "--cd=" + str(cwd / "decoy")
+        for option in tui.VALUE_OPTIONS - {"-C", "--cd"}:
+            with self.subTest(option=option):
+                self.assertEqual(launch_directory([option, decoy]), cwd)
+                self.assertEqual(launch_directory([option, "resume", "fork", "--last", "-C", str(target)]),
+                                 target.resolve())
+        for args in (["Explain -C decoy and --cd=decoy"],
+                     ["resume", "saved-session", 'Discuss "--cd=decoy"'],
+                     ["--", "resume", "-C", str(target)],
+                     ["fork", "saved-session", "--", "--cd=" + str(target)],
+                     ["-C"], ["-C", "--"]):
+            with self.subTest(args=args):
+                self.assertEqual(launch_directory(args), cwd)
+
+    def test_directory_flags_after_an_opaque_prompt_and_home_expansion(self):
+        target = Path.cwd() / "selected"
+        self.assertEqual(launch_directory(["resume", "saved-session", "opaque prompt", "-C", str(target)]),
+                         target.resolve())
+        with patch.dict(os.environ, {"HOME": str(Path.cwd()), "USERPROFILE": str(Path.cwd())}):
+            self.assertEqual(launch_directory(["fork", "--last", "--cd=~/selected"]), target.resolve())
+
+
+class RecoveryExitTests(unittest.TestCase):
+    def run_pending_recovery(self, chunks, *, stale_pending=False):
+        """No processes, installers or real terminal state are used by this relay."""
+        clock, children = [0.0], []
+        script = [("idle", None, None), *[("input", None, chunk) for chunk in chunks],
+                  ("exit", 1, None)]
+        session = "10000000-0000-0000-0000-000000000001"
+
+        class Auto:
+            model = "test-model"
+            pending = None
+            cancel_calls = 0
+
+            def new_child(self, source=None):
+                self.pending = session if source is None else None
+                return "unused-test-event-directory"
+
+            def cancel(self):
+                self.cancel_calls += 1
+                self.pending = None
+
+            def poll(self):
+                if self.pending and clock[0] >= 3:
+                    selected, self.pending = self.pending, None
+                    return selected
+
+        auto = Auto()
+
+        class Events:
+            def get(self, timeout):
+                clock[0] += 0.25
+                if clock[0] > 5:
+                    raise AssertionError("Terminal relay did not honor exit or finish recovery")
+                event = script.pop(0) if script else ("idle", None, None)
+                if event[0] == "exit":
+                    children[0].code = 0
+                    if stale_pending and auto.cancel_calls:
+                        auto.pending = session
+                return event
+
+        class NoThread:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def start(self):
+                pass
+
+        class Child:
+            def __init__(self, command, env, cwd, size):
+                self.code = 0 if children else None
+                self.sent = bytearray()
+                children.append(self)
+
+            def write(self, data):
+                self.sent.extend(data)
+
+            def poll(self):
+                return self.code
+
+            def resize(self, size):
+                pass
+
+            def close(self):
+                self.code = 0
+
+        fresh = Mock(return_value=["fake-fresh-command"])
+        console = SimpleNamespace(WindowsChild=Child, raw_console=lambda: nullcontext())
+        output = SimpleNamespace(buffer=BytesIO())
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(sys.modules, {"xingchi_conpty": console}))
+            stack.enter_context(patch.object(tui, "PosixChild", Child))
+            stack.enter_context(patch.object(tui, "Queue", Events))
+            stack.enter_context(patch.object(tui, "Thread", NoThread))
+            stack.enter_context(patch.object(tui, "monotonic", lambda: clock[0]))
+            stack.enter_context(patch.object(tui.shutil, "get_terminal_size", return_value=os.terminal_size((80, 24))))
+            stack.enter_context(patch.object(tui.sys, "stdout", output))
+            if os.name != "nt":
+                stack.enter_context(patch("termios.tcgetattr", return_value=[]))
+                stack.enter_context(patch("termios.tcsetattr"))
+                stack.enter_context(patch("tty.setraw"))
+                stack.enter_context(patch.object(tui.signal, "signal"))
+                stack.enter_context(patch.object(tui.sys, "stdin", SimpleNamespace(fileno=lambda: 0)))
+            result = tui.run_tui(["fake-initial-command"], {}, Path.cwd(), None, fresh, auto=auto)
+        return result, auto, children, fresh
+
+    def test_explicit_exit_never_relaunches_even_if_pending_is_rearmed(self):
+        for chunks in ([b"/quit\r"], [b"/ex", b"it", b"\r"],
+                       [b"\x1b[200~/quit\x1b[201~", b"\r"]):
+            with self.subTest(chunks=chunks):
+                result, auto, children, fresh = self.run_pending_recovery(chunks, stale_pending=True)
+                self.assertEqual(result, 0)
+                self.assertEqual(auto.cancel_calls, 1)
+                self.assertEqual(len(children), 1)
+                fresh.assert_not_called()
+                self.assertEqual(bytes(children[0].sent), b"".join(chunks))
+
+    def test_control_c_eot_and_enhanced_keys_cancel_pending_recovery(self):
+        for key in (b"\x03", b"\x04", b"\x1b[99;5u", b"\x1b[100;5u", b"\x1b[3u", b"\x1b[4u"):
+            with self.subTest(key=key):
+                _, auto, children, fresh = self.run_pending_recovery([key])
+                self.assertEqual(auto.cancel_calls, 1)
+                self.assertEqual(len(children), 1)
+                fresh.assert_not_called()
+
+    def test_quoted_commands_and_pasted_examples_do_not_cancel_recovery(self):
+        for chunks in ([b'Explain "/quit" and /exit\r'],
+                       [b"\x1b[200~Example:\n/quit\n/exit\x1b[201~", b"\r"],
+                       [b"\x1b[200~literal \x03 and \x04\x1b[201~", b"\r"]):
+            with self.subTest(chunks=chunks):
+                _, auto, children, fresh = self.run_pending_recovery(chunks)
+                self.assertEqual(auto.cancel_calls, 0)
+                self.assertEqual(len(children), 2)
+                fresh.assert_called_once()
 
 
 class CommandPopupScreenTests(unittest.TestCase):

@@ -28,7 +28,7 @@ KEY = os.environ.get("XINGCHI_API_KEY", "").strip()
 ASTRA_KEY = os.environ.get("XINGCHI_ASTRA_API_KEY", "").strip()
 MODEL = "gpt-6.1-sol"
 MODELS = (MODEL, "gpt-6-astra", "gpt-6-luna", "gpt-6-terra")
-MIN_CODEX_VERSION = (0, 170, 0)
+MIN_CODEX_VERSION = (0, 173, 0)
 FEATURE_DEFAULTS = {
     "api_key_model_discovery": "true",
     "image_generation": "true",
@@ -97,7 +97,7 @@ def assign(section, values, label):
 def discover_models_for(api_key):
     if not api_key:
         return []
-    request = Request(UPSTREAM + "/models", headers={"User-Agent": "codex_cli_rs/0.170.0"})
+    request = Request(UPSTREAM + "/models", headers={"User-Agent": "codex_cli_rs/0.173.0"})
     # urllib must not forward our API key if the endpoint redirects.
     request.add_unredirected_header("Authorization", "Bearer " + api_key)
     try:
@@ -219,6 +219,9 @@ def configure_codex(discovered=(), astra_discovered=()):
     root = {
         "model_provider": '"OpenAI"',
         "model_catalog_json": json.dumps(catalog_path, ensure_ascii=False),
+        # Both installers apply Full access on fresh installs and reinstalls.
+        "sandbox_mode": '"danger-full-access"',
+        "approval_policy": '"never"',
     }
     provider = {
         "name": '"OpenAI"',
@@ -242,7 +245,9 @@ def configure_codex(discovered=(), astra_discovered=()):
     )]
     saved = re.search(r'''(?m)^[ \t]*model[ \t]*=[ \t]*(["'])([^"'\n]+)\1[ \t]*(?:#.*)?$''', blocks[0])
     if not saved or saved[2] not in {entry["slug"] for entry in catalog["models"]}:
-        root["model"] = json.dumps(MODEL)
+        # Saved models are left in place on reinstall. Write new models first
+        # so subsequent runs retain the same root ordering.
+        root = {"model": json.dumps(MODEL), **root}
     headers = [""]
     for block in blocks[1:]:
         match = re.match(r"[ \t]*(\[[^\]\n]*\])", block)

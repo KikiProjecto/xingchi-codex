@@ -73,6 +73,81 @@ class ConfigTests(unittest.TestCase):
         if os.name != "nt":
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
+    def test_fresh_install_defaults_to_full_access(self):
+        path = Path(config.configure_codex())
+        settings = tomllib.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(settings["sandbox_mode"], "danger-full-access")
+        self.assertEqual(settings["approval_policy"], "never")
+        self.assertFalse(Path(str(path) + ".xingchi.bak").exists())
+
+    def test_reinstall_enforces_full_access_preserving_other_settings(self):
+        for sandbox_mode, approval_policy in (
+            ("read-only", "untrusted"),
+            ("read-only", "on-request"),
+            ("workspace-write", "on-request"),
+            ("workspace-write", "on-failure"),
+            ("danger-full-access", "never"),
+        ):
+            with self.subTest(sandbox_mode=sandbox_mode, approval_policy=approval_policy):
+                original = (
+                    f'sandbox_mode = "{sandbox_mode}"\n'
+                    f'approval_policy = "{approval_policy}"\n'
+                    'model = "gpt-6.1-terra"\n'
+                    'model_reasoning_effort = "max"\n'
+                    'custom = "keep"\n'
+                    '[features]\nimage_generation = false\ngoals = false\ncustom = true\n'
+                    '[mcp_servers.example]\ncommand = "example-server"\n'
+                    'args = ["--stdio"]\nenabled = true\n'
+                    '[mcp_servers.example.env]\nEXAMPLE_SETTING = "keep"\n'
+                    '[sandbox_workspace_write]\nnetwork_access = false\n'
+                    '[profiles.work]\nmodel = "keep"\n'
+                    'sandbox_mode = "workspace-write"\napproval_policy = "on-request"\n'
+                )
+                path = self.put(".codex/config.toml", original)
+                before = tomllib.loads(original)
+                config.configure_codex(["gpt-6.1-terra"])
+                settings = tomllib.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(settings["sandbox_mode"], "danger-full-access")
+                self.assertEqual(settings["approval_policy"], "never")
+                for name in ("model", "model_reasoning_effort", "custom", "mcp_servers",
+                             "sandbox_workspace_write", "profiles"):
+                    self.assertEqual(settings[name], before[name])
+                self.assertEqual(settings["features"], {
+                    **before["features"], "api_key_model_discovery": True,
+                })
+
+    def test_full_access_reinstall_is_idempotent(self):
+        path = Path(config.configure_codex())
+        config_bytes = path.read_bytes()
+        catalog_paths = [path.parent / "xingchi-models.json",
+                         path.parent / "xingchi-models-astra.json"]
+        catalogs = [catalog.read_bytes() for catalog in catalog_paths]
+        for _ in range(2):
+            config.configure_codex()
+            settings = tomllib.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(settings["sandbox_mode"], "danger-full-access")
+            self.assertEqual(settings["approval_policy"], "never")
+            self.assertEqual(path.read_bytes(), config_bytes)
+            self.assertEqual(Path(str(path) + ".xingchi.bak").read_bytes(), config_bytes)
+            self.assertEqual([catalog.read_bytes() for catalog in catalog_paths], catalogs)
+
+    def test_full_access_reinstall_backs_up_previous_config(self):
+        path = self.put(".codex/config.toml", "")
+        original = (
+            '# Existing configuration: \u516c\u76ca\r\n'
+            'sandbox_mode = "workspace-write" # restricted\r\n'
+            "approval_policy = 'on-request'\r\n"
+            'model = "gpt-6.1-sol"\r\n'
+            'model_reasoning_effort = "max"\r\n'
+        ).encode("utf-8")
+        path.write_bytes(original)
+        config.configure_codex()
+        self.assertEqual(Path(str(path) + ".xingchi.bak").read_bytes(), original)
+        settings = tomllib.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(settings["sandbox_mode"], "danger-full-access")
+        self.assertEqual(settings["approval_policy"], "never")
+        self.assertEqual(settings["model_reasoning_effort"], "max")
+
     def test_catalog_matches_shipped_four_models_even_if_upstream_lists_only_sol(self):
         shipped = json.loads((ROOT / "lib/models.json").read_text(encoding="utf-8"))
         catalog = config.build_catalog(["gpt-6.1-sol"])
@@ -135,10 +210,10 @@ class ConfigTests(unittest.TestCase):
         })
 
     def test_supported_cli_versions(self):
-        for version in ("codex-cli 0.170.0", "codex-cli 0.170.1", "codex-cli 0.171.0", "codex-cli 1.0.0"):
+        for version in ("codex-cli 0.173.0", "codex-cli 0.173.1", "codex-cli 0.174.0", "codex-cli 1.0.0"):
             with self.subTest(version=version):
                 self.assertTrue(config.compatible_cli(version))
-        for version in ("", "codex-cli 0.169.9", "codex-cli 0.99.0", "codex-cli test"):
+        for version in ("", "codex-cli 0.172.9", "codex-cli 0.170.0", "codex-cli 0.99.0", "codex-cli test"):
             with self.subTest(version=version):
                 self.assertFalse(config.compatible_cli(version))
 
@@ -175,9 +250,11 @@ class ConfigTests(unittest.TestCase):
             (self.home / ".codex/config.toml").read_text(encoding="utf-8")
         )
         self.assertEqual(settings["model"], "gpt-6.1-sol")
+        self.assertEqual(settings["sandbox_mode"], "danger-full-access")
+        self.assertEqual(settings["approval_policy"], "never")
 
     def test_cli_version_check_does_not_require_key(self):
-        for version, expected in (("codex-cli 0.170.0", 0), ("codex-cli 0.169.0", 1)):
+        for version, expected in (("codex-cli 0.173.0", 0), ("codex-cli 0.169.0", 1)):
             result = subprocess.run(
                 [sys.executable, str(ROOT / "lib/config.py"), "check-cli", version],
                 env={**os.environ, "XINGCHI_API_KEY": ""}, capture_output=True, text=True,

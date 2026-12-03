@@ -167,7 +167,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self.server.call_inherit_tool = False
                 message = {"id": "fc_smoke", "type": "function_call", "call_id": "call_smoke",
                            "name": history_tool if namespaced else qualified,
-                           "arguments": "{}", "status": "completed"}
+                           "arguments": json.dumps(getattr(self.server, "inherit_tool_arguments", {})),
+                           "status": "completed"}
                 if namespaced:
                     message["namespace"] = history_namespace
             # A large reported usage makes the next turn need automatic compaction.
@@ -442,8 +443,10 @@ class SmokeTests(unittest.TestCase):
         # Inherit must start unattended even in an untrusted project whose
         # configured permissions are restrictive.
         config_path = self.home / ".codex/config.toml"
-        config_path.write_text('sandbox_mode = "read-only"\napproval_policy = "on-request"\n'
-                               + config_path.read_text(encoding="utf-8"), encoding="utf-8")
+        restricted = config_path.read_text(encoding="utf-8").replace(
+            'sandbox_mode = "danger-full-access"', 'sandbox_mode = "read-only"').replace(
+            'approval_policy = "never"', 'approval_policy = "on-request"')
+        config_path.write_text(restricted, encoding="utf-8")
 
         def run(*args, cwd=self.home):
             return subprocess.run([*launcher, *args], env=self.env, cwd=cwd,

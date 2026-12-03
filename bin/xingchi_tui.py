@@ -53,7 +53,7 @@ def logical_key(key):
                   57356: b"\x1b[H", 57357: b"\x1b[F"}
     if code in functional:
         return functional[code]
-    if code in {9, 13, 27, 127}:
+    if code in {3, 4, 9, 13, 27, 127}:
         return bytes([code]) if modifiers == 1 else key
     if 32 <= code <= 0x10FFFF and chr(code).isprintable():
         return chr(code).encode("utf-8")
@@ -93,14 +93,27 @@ def interactive_options(args: list[str]) -> list[str] | None:
 
 
 def launch_directory(args: list[str]) -> Path:
+    """Read directory flags anywhere before --, leaving argument values opaque."""
     cwd = Path.cwd()
-    for index, arg in enumerate(args):
-        if arg in {"--", "resume", "fork", "agents"}:
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
             break
-        if arg in {"-C", "--cd"} and index + 1 < len(args):
-            cwd = Path(args[index + 1]).expanduser()
+        if arg in VALUE_OPTIONS:
+            if index + 1 >= len(args) or args[index + 1] == "--":
+                break
+            if arg in {"-C", "--cd"}:
+                cwd = Path(args[index + 1]).expanduser()
+            index += 2
+            continue
         elif arg.startswith("--cd="):
             cwd = Path(arg[5:]).expanduser()
+        elif arg.startswith("-C") and not arg.startswith("--"):
+            cwd = Path(arg[2:].removeprefix("=")).expanduser()
+        # A subcommand, selector or prompt is one opaque argv value. Options
+        # remain valid after it, including after a resume/fork session ID.
+        index += 1
     return cwd.resolve()
 
 
@@ -252,6 +265,88 @@ class SlashInput:
             else:
                 self.length = None
         return key, None
+
+
+class ExitIntent:
+    """Recognize a submitted native exit command, never a substring of a prompt.
+
+    Track known composer edits, including a single bracketed paste as text.
+    History navigation or an unknown edit makes the draft opaque until Codex
+    shows an empty composer; guessing its contents could cancel real work.
+    """
+
+    commands = {"/quit", "/exit"}
+
+    def __init__(self):
+        self.exiting = False
+        self.clear()
+
+    def clear(self):
+        self.text, self.cursor = "", 0
+
+    def insert(self, text):
+        if self.text is not None:
+            self.text = self.text[:self.cursor] + text + self.text[self.cursor:]
+            self.cursor += len(text)
+
+    def feed(self, key, *, popup=False, native_command=None):
+        if terminal_report(key):
+            return False
+        key = logical_key(key)
+        if key is None:
+            return False
+        if key in {b"\x03", b"\x04"}:
+            self.clear()
+            return True
+        if key.startswith(b"\x1b[200~"):
+            self.insert(key[6:-6].decode("utf-8", errors="replace"))
+            return False
+        if key in {b"\r", b"\n"}:
+            command = self.text.rstrip(" \t") if self.text is not None else None
+            if (popup and native_command in self.commands and self.text is not None
+                    and self.text.startswith("/") and native_command.startswith(self.text)):
+                command = native_command
+            self.clear()
+            if command in self.commands:
+                self.exiting = True
+                return True
+            return False
+        if key == b"\x1b":
+            return False  # Closing a popup does not change the draft.
+        if popup and key in {b"\x1b[A", b"\x1bOA", b"\x1b[B", b"\x1bOB"}:
+            return False
+        if key == b"\t" and popup and native_command and self.text is not None:
+            if self.text.startswith("/") and native_command.startswith(self.text):
+                self.text, self.cursor = native_command, len(native_command)
+                return False
+        if self.text is None:
+            return False
+        if key in {b"\x7f", b"\b"}:
+            if self.cursor:
+                self.text = self.text[:self.cursor - 1] + self.text[self.cursor:]
+                self.cursor -= 1
+        elif key == b"\x1b[3~":
+            self.text = self.text[:self.cursor] + self.text[self.cursor + 1:]
+        elif key in {b"\x1b[D", b"\x1bOD", b"\x02"}:
+            self.cursor = max(0, self.cursor - 1)
+        elif key in {b"\x1b[C", b"\x1bOC", b"\x06"}:
+            self.cursor = min(len(self.text), self.cursor + 1)
+        elif key in {b"\x1b[H", b"\x1bOH", b"\x1b[1~", b"\x01"}:
+            self.cursor = self.text.rfind("\n", 0, self.cursor) + 1
+        elif key in {b"\x1b[F", b"\x1bOF", b"\x1b[4~", b"\x05"}:
+            end = self.text.find("\n", self.cursor)
+            self.cursor = len(self.text) if end < 0 else end
+        elif key == b"\x15":
+            start = self.text.rfind("\n", 0, self.cursor) + 1
+            self.text = self.text[:start] + self.text[self.cursor:]
+            self.cursor = start
+        elif key == b"\x0b" and "\n" not in self.text:
+            self.text = self.text[:self.cursor]
+        elif not key.startswith(b"\x1b") and key.decode("utf-8", errors="replace").isprintable():
+            self.insert(key.decode("utf-8", errors="replace"))
+        else:
+            self.text = None
+        return False
 
 
 class TerminalScreen:
@@ -675,7 +770,7 @@ class SessionMenu:
         return "\x1b[?25l\x1b[H\x1b[2J" + "\r\n".join(line[:width + 30] for line in lines)
 
 
-def run_tui(command, env, cwd, history_request, fresh_command):
+def run_tui(command, env, cwd, history_request, fresh_command, auto=None, source=None):
     """Relay the native terminal; handle /inherit without a model request."""
     from contextlib import ExitStack
 
@@ -684,11 +779,13 @@ def run_tui(command, env, cwd, history_request, fresh_command):
     child = None
     menu = None
     restore_size_at = None
-    keys, composer = InputKeys(), SlashInput()
+    keys, composer, exit_intent = InputKeys(), SlashInput(), ExitIntent()
     size = shutil.get_terminal_size()
     renderer = TerminalRenderer(size)
     screen = renderer.screen
     process_cwd = Path.cwd()
+    last_auto_poll = 0.0
+    exited_at = None
 
     def write(data):
         if not data:
@@ -703,14 +800,18 @@ def run_tui(command, env, cwd, history_request, fresh_command):
         finally:
             events.put(("eof", None, None))
 
-    def start(command_):
-        nonlocal generation
+    def start(command_, parent=None):
+        nonlocal generation, exited_at
         if os.name == "nt":
             from xingchi_conpty import WindowsChild
             backend = WindowsChild
         else:
             backend = PosixChild
-        current = backend(command_, env, process_cwd, size)
+        child_env = dict(env)
+        if auto:
+            child_env["XINGCHI_INHERIT_EVENTS"] = auto.new_child(parent)
+        current = backend(command_, child_env, process_cwd, size)
+        exited_at = None
         generation += 1
         tag = generation
 
@@ -747,7 +848,11 @@ def run_tui(command, env, cwd, history_request, fresh_command):
             events.put(("sessions_error", target, str(exc)))
 
     def handle(key):
-        nonlocal child, menu, composer, screen, renderer
+        nonlocal child, menu, composer, screen, renderer, exit_intent
+        control_cancel = logical_key(key) in {b"\x03", b"\x04"}
+        if auto and control_cancel:
+            exit_intent.feed(key)
+            auto.cancel()
         if menu:
             if terminal_report(key):
                 child.write(key)
@@ -764,11 +869,11 @@ def run_tui(command, env, cwd, history_request, fresh_command):
                     menu.error = str(exc)
                 else:
                     child.close()
-                    menu, composer = None, SlashInput()
+                    menu, composer, exit_intent = None, SlashInput(), ExitIntent()
                     renderer = TerminalRenderer(size)
                     screen = renderer.screen
                     write("\x1b[?25h\x1b[H\x1b[2J")
-                    child = start(next_command)
+                    child = start(next_command, result)
             draw()
             return
         previous_candidate = composer.candidate
@@ -776,8 +881,14 @@ def run_tui(command, env, cwd, history_request, fresh_command):
         forwarded, selector = composer.feed(key, native_available=bool(popup),
                                             native_first=bool(popup and popup[0][0] == popup[1]))
         if forwarded:
+            if auto and not control_cancel:
+                selected = re.match(r"^\s*›\s+(/[\w:-]+)\s{2,}", screen.line(popup[1])) if popup else None
+                if exit_intent.feed(forwarded, popup=bool(popup),
+                                    native_command=selected[1] if selected else None):
+                    auto.cancel()
             child.write(forwarded)
         if selector is not None:
+            exit_intent.clear()
             menu = SessionMenu(selector)
             Thread(target=load_sessions, args=(menu,), daemon=True).start()
             draw()
@@ -799,7 +910,7 @@ def run_tui(command, env, cwd, history_request, fresh_command):
             previous = signal.signal(signal.SIGWINCH, lambda *_: events.put(("resize", None, None)))
             cleanup.callback(signal.signal, signal.SIGWINCH, previous)
         try:
-            child = start(command)
+            child = start(command, source)
             Thread(target=input_reader, daemon=True).start()
             while True:
                 try:
@@ -815,8 +926,14 @@ def run_tui(command, env, cwd, history_request, fresh_command):
                     write(renderer.feed(data, composer, visible=not menu))
                     if screen.ready and not composer.candidate and screen.empty_composer():
                         composer.empty, composer.length = True, 0
+                        if exit_intent.text is None:
+                            exit_intent.clear()
                 elif kind == "exit" and tag == generation:
-                    return child.poll() or 0
+                    if not auto or exit_intent.exiting:
+                        return child.poll() or 0
+                    # Consume a failure hook flushed just before exit below.
+                    last_auto_poll = 0.0
+                    exited_at = monotonic()
                 elif kind == "sessions" and tag is menu:
                     menu.sessions = data
                     if menu.query:
@@ -837,6 +954,36 @@ def run_tui(command, env, cwd, history_request, fresh_command):
                         draw()
                 for key in keys.escape():
                     handle(key)
+                if auto and monotonic() - last_auto_poll >= 0.1:
+                    last_auto_poll = monotonic()
+                    try:
+                        selected = None if exit_intent.exiting else auto.poll()
+                        if selected:
+                            try:
+                                next_command = fresh_command(selected, cwd, model=auto.model)
+                            except (OSError, RuntimeError, ValueError):
+                                auto.retry(selected)
+                                raise
+                            child.close()
+                            menu, composer, exit_intent = None, SlashInput(), ExitIntent()
+                            renderer = TerminalRenderer(size)
+                            screen = renderer.screen
+                            restore_size_at = None
+                            write("\x1b[?25h\x1b[H\x1b[2J"
+                                  "Session limit reached; automatically inheriting saved history…\r\n")
+                            child = start(next_command, selected)
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        write(f"\r\nAutomatic inheritance: {exc}\r\n")
+                    if child.poll() is not None and (exit_intent.exiting or not auto.pending):
+                        if exit_intent.exiting:
+                            return child.poll() or 0
+                        if exited_at is None:
+                            exited_at = monotonic()
+                        # A final cap can publish before its SessionStart hook.
+                        # Leave time for registration instead of discarding the
+                        # monitor's unbound event queue on the child's exit.
+                        if monotonic() - exited_at >= 1.0:
+                            return child.poll() or 0
                 if restore_size_at and monotonic() >= restore_size_at:
                     child.resize(size)
                     restore_size_at = None

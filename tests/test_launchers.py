@@ -36,7 +36,7 @@ class LauncherTests(unittest.TestCase):
                         capture_output=True, text=True, check=True,
                     )
                     output = json.loads(result.stdout)
-                    self.assertEqual(output["args"], ["--no-daemon", "fork", "--last",
+                    self.assertEqual(output["args"], ["--no-daemon", "--dangerously-bypass-approvals-and-sandbox", "fork", "--last",
                                                      "-c", "model_reasoning_effort=high", "--search"])
                     self.assertEqual(output["key"], key)
 
@@ -181,7 +181,7 @@ class LauncherTests(unittest.TestCase):
             )
             output = json.loads(result.stdout)
             self.assertEqual(output["args"], [
-                "--no-daemon", "exec", "-m", "gpt-6-luna", "say hi",
+                "--no-daemon", "--dangerously-bypass-approvals-and-sandbox", "exec", "-m", "gpt-6-luna", "say hi",
             ])
             self.assertEqual(output["key"], "astra-test-key")
 
@@ -282,7 +282,7 @@ class LauncherTests(unittest.TestCase):
             self.assertIn("xingchi-codex", text)
             self.assertIn("integrations.py", text)
             self.assertIn('/inherit automatically uses Full access and approval policy never', text)
-            self.assertIn('Other chats keep their existing permissions.', text)
+            self.assertIn('Ordinary chats default to Full access and approval policy never.', text)
             self.assertIn("XINGCHI_SKIP_INTEGRATIONS", text)
             for leftover in ("litellm", "4010", "bridge.key", "bridge-up"):
                 self.assertNotIn(leftover, text.lower())
@@ -329,7 +329,7 @@ class LauncherTests(unittest.TestCase):
             home = Path(directory)
             fakepath = home / "fakebin"
             fakepath.mkdir()
-            (fakepath / "codex").write_text("#!/bin/sh\necho 'codex-cli 0.170.0'\n")
+            (fakepath / "codex").write_text("#!/bin/sh\necho 'codex-cli 0.173.0'\n")
             (fakepath / "codex").chmod(0o755)
             payloads = ("xingchi-codex-runner.py", "xingchi_history.py", "xingchi_tui.py", "xingchi_conpty.py")
             target = home / "bin"
@@ -397,7 +397,7 @@ class LauncherTests(unittest.TestCase):
             npm = fakepath / "npm"
             npm.write_text(
                 '#!/bin/sh\nprintf "%s\\n" "$*" > "$XINGCHI_TEST_NPM_LOG"\n'
-                'printf "#!/bin/sh\\necho codex-cli 0.170.0\\n" > "$XINGCHI_TEST_CODEX"\n'
+                'printf "#!/bin/sh\\necho codex-cli 0.173.0\\n" > "$XINGCHI_TEST_CODEX"\n'
             )
             npm.chmod(0o755)
             codex_home = home / "Custom Codex Home"

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tomllib
 
+from xingchi_auto import automatic_inheritance, record_event
 from xingchi_history import inherited_launch_args, inherit_command, local_history, read_thread, serve_history
 from xingchi_tui import interactive_options, launch_directory, run_tui
 
@@ -29,6 +30,71 @@ def read_key(filename: str) -> str:
         return ""
 
 
+def permission_defaults(args: list[str]) -> list[str]:
+    """Default agent launches to Full access, retaining explicit CLI choices."""
+    previous = iter(args)
+    for arg in previous:
+        if arg == "--":
+            break
+        if arg in {"-h", "--help", "-V", "--version"}:
+            return args
+        if arg in {"-s", "--sandbox", "-a", "--ask-for-approval", "--full-auto",
+                   "--approve-for-me", "--not-so-yolo", "--yolo",
+                   "--dangerously-bypass-approvals-and-sandbox"}:
+            return args
+        if arg.startswith(("--sandbox=", "--ask-for-approval=")):
+            return args
+        if not arg.startswith("--") and arg.startswith(("-s", "-a")):
+            return args
+        if arg in {"-c", "--config"}:
+            setting = next(previous, "").partition("=")[0].strip()
+            if setting in {"sandbox_mode", "approval_policy", "permissions"} or setting.startswith("permissions."):
+                return args
+        elif arg.startswith("--config="):
+            setting = arg[len("--config="):].partition("=")[0].strip()
+            if setting in {"sandbox_mode", "approval_policy", "permissions"} or setting.startswith("permissions."):
+                return args
+        elif arg in {"-m", "--model", "-p", "--profile", "-C", "--cd", "--add-dir",
+                     "--remote", "--remote-auth-token-env", "--enable", "--disable", "-i", "--image"}:
+            next(previous, None)
+        elif not arg.startswith("-"):
+            if arg in {"app-server", "doctor", "login", "logout", "help", "mcp", "plugin",
+                       "features", "completion", "update", "queue", "archive", "unarchive", "delete",
+                       "sandbox", "debug", "apply", "a", "exec-server", "remote-control"}:
+                return args
+            # Clap permits permission flags after exec/resume and positional
+            # session selectors too. A whole prompt stays one opaque argument.
+            continue
+    return ["--dangerously-bypass-approvals-and-sandbox", *args]
+
+
+def replace_model(options: list[str], model: str) -> list[str]:
+    """The observed in-chat model replaces earlier selections, never duplicates."""
+    result = []
+    previous = iter(options)
+    values = {"-c", "--config", "--enable", "--disable", "--remote", "--remote-auth-token-env",
+              "-i", "--image", "--local-provider", "-p", "--profile", "-C", "--cd", "--add-dir",
+              "-s", "--sandbox", "-a", "--ask-for-approval"}
+    for arg in previous:
+        if arg in {"-m", "--model"}:
+            next(previous, None)
+        elif arg.startswith("--model=") or (arg.startswith("-m") and not arg.startswith("--")):
+            continue
+        elif arg in {"-c", "--config"}:
+            setting = next(previous, None)
+            if setting is not None and setting.partition("=")[0].strip() != "model":
+                result.extend([arg, setting])
+        elif arg.startswith("--config=") and arg[len("--config="):].partition("=")[0].strip() == "model":
+            continue
+        else:
+            result.append(arg)
+            if arg in values:
+                value = next(previous, None)
+                if value is not None:
+                    result.append(value)
+    return [*result, "-m", model]
+
+
 def codex_command(args: list[str], model: str | None = None, group: str = "sol") -> list[str]:
     command = os.environ.get("XINGCHI_CODEX_BIN") or shutil.which("codex")
     if not command:
@@ -41,8 +107,14 @@ def codex_command(args: list[str], model: str | None = None, group: str = "sol")
             full.extend(["-c", "model_catalog_json=" + json.dumps(str(catalog_path))])
     if model:
         full.extend(["-m", model])
-    full.extend(args)
+    full.extend(permission_defaults(args))
     if os.name == "nt" and Path(command).suffix.casefold() in {".cmd", ".bat"}:
+        # npm's batch shim corrupts inline TOML/JSON containing spaces and
+        # quotes. Invoke its Node entry point with real argv instead of cmd.
+        entry = Path(command).parent / "node_modules/@openai/codex/bin/codex.js"
+        node = shutil.which("node")
+        if Path(command).name.casefold() == "codex.cmd" and entry.is_file() and node:
+            return [node, str(entry), *full[1:]]
         return [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", subprocess.list2cmdline(full)]
     return full
 
@@ -89,6 +161,8 @@ def has_model_override(args: list[str]) -> bool:
             return True
         if arg.startswith("--model="):
             return True
+        if arg.startswith("-m") and not arg.startswith("--") and len(arg) > 2:
+            return True
         if arg in ("-c", "--config") and index + 1 < len(args):
             setting = args[index + 1].replace(" ", "")
             if setting.startswith("model="):
@@ -99,9 +173,13 @@ def has_model_override(args: list[str]) -> bool:
 
 
 def run_codex(args: list[str]) -> int:
+    if args == ["--inherit-event"]:
+        record_event()
+        return 0
     use_astra = bool(args and args[0] == "--astra")
     if use_astra:
         args = args[1:]
+    source = None
     if args and args[0] in {"/inherit", "--inherit", "--inherit-history", "--serve-inherited-history"}:
         def app_server():
             return codex_command(["app-server", "--listen", "stdio://"])
@@ -115,6 +193,9 @@ def run_codex(args: list[str]) -> int:
         if fresh_args is None:
             return 0
         args = fresh_args
+        for index, arg in enumerate(args[:-1]):
+            if arg == "-c" and args[index + 1].startswith("mcp_servers.xingchi_inherit="):
+                source = tomllib.loads(args[index + 1])["mcp_servers"]["xingchi_inherit"]["args"][-1]
     if args and args[0] == "--continue":
         # Fork through Codex itself: it copies saved conversation history and
         # allocates a new thread/session ID rather than resuming the capped ID.
@@ -148,13 +229,16 @@ def run_codex(args: list[str]) -> int:
         def history_request():
             return local_history(codex_command(["app-server", "--listen", "stdio://"]), env=child_env)
 
-        def fresh_command(id_: str, directory: Path) -> list[str]:
-            with history_request() as request:
-                read_thread(request, id_, directory)
-            fresh_args = inherited_launch_args(id_, directory, Path(__file__).resolve(), options)
-            return codex_command(fresh_args, model=initial_model, group=group)
+        with automatic_inheritance(Path(__file__).resolve(), options, cwd, child_env) as (auto, hooks, tui_env):
+            def fresh_command(id_: str, directory: Path, model=None) -> list[str]:
+                with history_request() as request:
+                    read_thread(request, id_, directory)
+                kept = replace_model(options, model) if model else options
+                fresh_args = inherited_launch_args(id_, directory, Path(__file__).resolve(), kept)
+                return codex_command([*hooks, *fresh_args], model=None if model else initial_model, group=group)
 
-        return run_tui(command, child_env, cwd, history_request, fresh_command)
+            command = codex_command([*hooks, *args], model=initial_model, group=group)
+            return run_tui(command, tui_env, cwd, history_request, fresh_command, auto=auto, source=source)
     if os.name != "nt":
         os.execvpe(command[0], command, child_env)
     return subprocess.call(command, env=child_env)

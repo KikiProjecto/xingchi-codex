@@ -1,0 +1,69 @@
+"""Cross-platform launcher permissions and Windows argument transport."""
+
+import importlib.util
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "bin"))
+SPEC = importlib.util.spec_from_file_location("xingchi_runner_tests", ROOT / "bin/xingchi-codex-runner.py")
+runner = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(runner)
+FULL = "--dangerously-bypass-approvals-and-sandbox"
+
+
+class PermissionDefaultTests(unittest.TestCase):
+    def test_rollover_replaces_the_launch_model_instead_of_repeating_it(self):
+        for selected in (["-m", "old"], ["--model", "old"], ["--model=old"], ["-mold"],
+                         ["-c", 'model="old"'], ["--config=model=old"]):
+            with self.subTest(selected=selected):
+                self.assertEqual(runner.replace_model([*selected, "--search"], "new"),
+                                 ["--search", "-m", "new"])
+        self.assertEqual(runner.replace_model(["-C", "-model-directory", "-c", 'model_reasoning_effort="max"'], "new"),
+                         ["-C", "-model-directory", "-c", 'model_reasoning_effort="max"', "-m", "new"])
+
+    def test_ordinary_agent_launches_default_to_full_access(self):
+        for args in ([], ["-m", "gpt-6.1-sol"], ["exec", "do work"], ["resume", "--last"],
+                     ["fork", "--last"], ["--", "a prompt"], ["prompt mentions --sandbox=read-only"]):
+            with self.subTest(args=args):
+                self.assertEqual(runner.permission_defaults(args), [FULL, *args])
+
+    def test_explicit_permission_flags_and_config_remain_authoritative(self):
+        for args in (["-s", "read-only"], ["--sandbox=read-only"], ["-a", "on-request"],
+                     ["--approve-for-me"], [FULL], ["-c", 'sandbox_mode="read-only"'],
+                     ["--config=approval_policy=on-request"], ["exec", "-s", "read-only", "task"],
+                     ["resume", "session-id", "-a", "on-request"], ["--", "--sandbox=read-only"]):
+            with self.subTest(args=args):
+                expected = [FULL, *args] if args[0] == "--" else args
+                self.assertEqual(runner.permission_defaults(args), expected)
+
+    def test_flag_like_model_and_directory_values_are_opaque(self):
+        args = ["-m", "--sandbox=read-only", "-C", "-some-directory", "-c", "model_reasoning_effort=high"]
+        self.assertEqual(runner.permission_defaults(args), [FULL, *args])
+
+    def test_read_only_administration_and_help_are_not_modified(self):
+        for args in (["--help"], ["--version"], ["app-server", "--listen", "stdio://"],
+                     ["doctor"], ["mcp", "list"]):
+            self.assertEqual(runner.permission_defaults(args), args)
+
+    @unittest.skipUnless(os.name == "nt", "Windows npm shim transport")
+    def test_npm_shim_uses_node_with_unmodified_quoted_arguments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            entry = home / "node_modules/@openai/codex/bin/codex.js"
+            entry.parent.mkdir(parents=True)
+            entry.write_text("// npm entry point\n")
+            payload = 'hooks.SessionStart=[{hooks=[{command="a b"}]}]'
+            with patch.dict(os.environ, {"XINGCHI_CODEX_BIN": str(home / "codex.cmd")}), \
+                    patch.object(runner.shutil, "which", return_value="node.exe"):
+                command = runner.codex_command(["-c", payload])
+            self.assertEqual(command[:2], ["node.exe", str(entry)])
+            self.assertEqual(command[-2:], ["-c", payload])
+
+
+if __name__ == "__main__":
+    unittest.main()
