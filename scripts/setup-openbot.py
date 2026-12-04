@@ -42,6 +42,12 @@ def desktop_entry(text: str, launcher: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
+def environment_value(value: str) -> str:
+    # environment.d expands variables even inside quotes. Double literal dollars
+    # and quote spaces/backslashes without applying shell interpolation.
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "$$") + '"'
+
+
 def setup(home: Path, openbot: Path, xingchi: Path, template: Path, apply: bool) -> list[Path]:
     for executable in (openbot, xingchi):
         if not executable.is_file() or not os.access(executable, os.X_OK):
@@ -58,6 +64,10 @@ def setup(home: Path, openbot: Path, xingchi: Path, template: Path, apply: bool)
     if xingchi.resolve() in (launcher.resolve(), provider.resolve()):
         raise ValueError("Xingchi executable must be xingchi-codex, not a generated launcher")
     desktop = home / ".local/share/applications/openbot.desktop"
+    autostart = home / ".config/autostart/openbot.desktop"
+    environment = home / ".config/environment.d/60-xingchi-openbot.conf"
+    if autostart.is_symlink():
+        raise ValueError(f"refusing to replace symbolic link: {autostart}")
     source = desktop if desktop.is_file() else template
     entries = [
         (provider, "\n".join([
@@ -73,14 +83,21 @@ def setup(home: Path, openbot: Path, xingchi: Path, template: Path, apply: bool)
             "exec " + shlex.quote(str(openbot)) + ' "$@"', "",
         ]), 0o755),
         (desktop, desktop_entry(source.read_text(encoding="utf-8"), launcher), 0o644),
+        # OpenBot refreshes its own autostart Exec using its binary path. The
+        # user manager must therefore also know the provider override at login.
+        (environment, MARKER + "\nOPENBOT_CODEX_PATH=" + environment_value(str(provider)) + "\n", 0o644),
     ]
+    # Login startup has a separate Exec field and can otherwise bypass the
+    # provider wrapper after reboot. Preserve whether startup is enabled.
+    if autostart.exists():
+        entries.append((autostart, desktop_entry(autostart.read_text(encoding="utf-8"), launcher), 0o644))
     # Validate every target before making any changes. Do not replace unrelated
     # command wrappers or write through a link into someone else's installation.
     for path, _, _ in entries:
         if path.is_symlink():
             raise ValueError(f"refusing to replace symbolic link: {path}")
         if path.exists() and (not path.is_file() or
-                             path != desktop and MARKER not in path.read_text(encoding="utf-8")):
+                             path not in (desktop, autostart) and MARKER not in path.read_text(encoding="utf-8")):
             raise ValueError(f"existing unmanaged launcher: {path}")
     changed = []
     for path, text, mode in entries:
@@ -122,6 +139,9 @@ def main() -> int:
         print(("installed: " if args.apply else "would update: ") + str(path))
     print("OpenBot Codex defaults: gpt-6.1-sol; full access; approval policy never")
     print("Shared skills: ~/.agents/skills (OpenBot and Codex read this library directly)")
+    print("Updated Xingchi runtimes recover stdio session caps automatically; see the openbot-recovery skill.")
+    print("Existing login autostart entries also use the launcher; startup enable/disable settings are preserved.")
+    print("The systemd user environment persists OPENBOT_CODEX_PATH across login and OpenBot's autostart refresh.")
     print("Restart OpenBot from its desktop entry or ~/.local/bin/openbot to use the launcher.")
     return 0
 

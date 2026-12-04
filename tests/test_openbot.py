@@ -2,6 +2,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -35,7 +36,7 @@ class OpenBotSetupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             home, app, xingchi, template = self.fixture(Path(directory))
             paths = setup_openbot.setup(home, app, xingchi, template, False)
-            self.assertEqual(len(paths), 3)
+            self.assertEqual(len(paths), 4)
             self.assertFalse((home / ".local").exists())
             self.assertEqual(paths, setup_openbot.setup(home, app, xingchi, template, True))
             launch = subprocess.run([str(home / ".local/bin/openbot"), "openbot://test"], capture_output=True, text=True, check=True)
@@ -62,6 +63,84 @@ class OpenBotSetupTests(unittest.TestCase):
             self.assertIn("Comment=My settings", desktop.read_text())
             self.assertIn("[Desktop Action Logs]\nExec=openbot-logs", desktop.read_text())
             self.assertEqual(desktop.with_name("openbot.desktop.xingchi.bak").read_text(), original)
+
+    def test_existing_login_autostart_uses_wrapper_with_a_clean_environment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home, app, xingchi, template = self.fixture(Path(directory))
+            autostart = home / ".config/autostart/openbot.desktop"
+            autostart.parent.mkdir(parents=True)
+            original = ("[Desktop Entry]\nType=Application\nName=OpenBot\n"
+                        f'Exec="{app}"\nTryExec={app}\nTerminal=false\n'
+                        "X-GNOME-Autostart-enabled=true\nX-GNOME-Autostart-Delay=5\n")
+            autostart.write_text(original)
+            self.assertIn(autostart, setup_openbot.setup(home, app, xingchi, template, False))
+            self.assertEqual(autostart.read_text(), original, "preview must not change login startup")
+            setup_openbot.setup(home, app, xingchi, template, True)
+            updated = autostart.read_text()
+            self.assertIn("X-GNOME-Autostart-enabled=true\nX-GNOME-Autostart-Delay=5", updated)
+            self.assertIn(f"TryExec={home / '.local/bin/openbot'}", updated)
+            command = next(line[5:] for line in updated.splitlines() if line.startswith("Exec="))
+            launch = subprocess.run([arg for arg in shlex.split(command) if arg != "%U"],
+                                    env={"HOME": str(home), "PATH": os.environ["PATH"]},
+                                    capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(launch.stdout)["provider"],
+                             str(home / ".local/bin/xingchi-openbot-codex"))
+            self.assertEqual(autostart.with_name("openbot.desktop.xingchi.bak").read_text(), original)
+            self.assertEqual(setup_openbot.setup(home, app, xingchi, template, True), [])
+
+    def test_login_autostart_is_not_enabled_when_absent_or_disabled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home, app, xingchi, template = self.fixture(Path(directory))
+            autostart = home / ".config/autostart/openbot.desktop"
+            setup_openbot.setup(home, app, xingchi, template, True)
+            self.assertFalse(autostart.exists())
+            autostart.parent.mkdir(parents=True)
+            autostart.write_text(template.read_text() + "Hidden=true\nX-GNOME-Autostart-enabled=false\n")
+            setup_openbot.setup(home, app, xingchi, template, True)
+            self.assertIn("Hidden=true\nX-GNOME-Autostart-enabled=false\n", autostart.read_text())
+
+    def test_persists_provider_path_for_user_manager_login_startup(self):
+        generator = Path("/usr/lib/systemd/user-environment-generators/30-systemd-environment-d-generator")
+        if not generator.is_file():
+            self.skipTest("systemd environment.d generator not installed")
+        with tempfile.TemporaryDirectory() as directory:
+            home, app, xingchi, template = self.fixture(Path(directory))
+            home = home.rename(home.with_name('home with space $PATH "quoted"'))
+            setup_openbot.setup(home, app, xingchi, template, True)
+            result = subprocess.run([str(generator)],
+                                    env={"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
+                                         "PATH": os.environ["PATH"]},
+                                    capture_output=True, text=True, check=True)
+            assignment = next(line for line in result.stdout.splitlines()
+                              if line.startswith("OPENBOT_CODEX_PATH="))
+            # The generator emits shell-escaped assignments. Simulate a direct
+            # application launch after OpenBot refreshes its autostart entry.
+            launch = subprocess.run(["sh", "-c", assignment + '\nexport OPENBOT_CODEX_PATH\nexec "$@"',
+                                     "sh", str(app)], env={"PATH": os.environ["PATH"]},
+                                    capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(launch.stdout)["provider"],
+                             str(home / ".local/bin/xingchi-openbot-codex"))
+
+    def test_refuses_unmanaged_login_environment_before_writing_launchers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home, app, xingchi, template = self.fixture(Path(directory))
+            environment = home / ".config/environment.d/60-xingchi-openbot.conf"
+            environment.parent.mkdir(parents=True)
+            environment.write_text("MY_CUSTOM_SETTING=keep\n")
+            with self.assertRaisesRegex(ValueError, "unmanaged launcher"):
+                setup_openbot.setup(home, app, xingchi, template, True)
+            self.assertEqual(environment.read_text(), "MY_CUSTOM_SETTING=keep\n")
+            self.assertFalse((home / ".local").exists())
+
+    def test_refuses_autostart_symlink_before_installing_launchers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home, app, xingchi, template = self.fixture(Path(directory))
+            autostart = home / ".config/autostart/openbot.desktop"
+            autostart.parent.mkdir(parents=True)
+            autostart.symlink_to(template)
+            with self.assertRaisesRegex(ValueError, "symbolic link"):
+                setup_openbot.setup(home, app, xingchi, template, True)
+            self.assertFalse((home / ".local").exists())
 
     def test_refuses_unmanaged_wrapper_before_writing_other_files(self):
         with tempfile.TemporaryDirectory() as directory:
