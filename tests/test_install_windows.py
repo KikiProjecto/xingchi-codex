@@ -430,6 +430,12 @@ class PowerShellBootstrapTests(unittest.TestCase):
         self.check_cli_install()
 
     def test_npm_update_selects_new_cli_over_an_older_path_copy(self):
+        # CI also installs a compatible reference CLI later on PATH. Keep an
+        # outdated fixture first so it cannot bypass this test's npm update.
+        host_bin = self.home / "host CLI"
+        host_bin.mkdir()
+        self.fake_codex(host_bin / "codex", "0.173.0")
+        self.env["PATH"] += os.pathsep + str(host_bin)
         self.fake_codex(self.fake_bin / "codex", "0.172.0")
         self.check_cli_install()
 
@@ -652,19 +658,35 @@ class WindowsInstallTests(unittest.TestCase):
         prefix = self.home / "custom npm prefix"
         prefix.mkdir()
         (self.home / "fakebin/codex.cmd").replace(prefix / "codex.cmd")
+        # Without this outdated stub, CI's compatible reference Codex remains
+        # on PATH, skips npm entirely, and gets pinned instead of our fixture.
+        (self.home / "fakebin/codex.cmd").write_text(
+            '@echo off\nif "%~1"=="--version" (\n'
+            '  echo codex-cli 0.172.0\n  exit /b 0\n)\n'
+            'echo Unexpected launch of outdated Codex fixture 1>&2\nexit /b 92\n'
+        )
+        installed = self.home / "npm-install.txt"
         (self.home / "fakebin/npm.cmd").write_text(
             '@echo off\nif "%~1"=="prefix" (\n'
             f'  echo {prefix}\n  exit /b 0\n)\n'
-            'if "%~1 %~2 %~3"=="install -g @openai/codex" exit /b 0\n'
+            'if "%~1 %~2 %~3"=="install -g @openai/codex" (\n'
+            f'  echo installed>"{installed}"\n  exit /b 0\n)\n'
             'exit /b 91\n'
         )
         path_before = _user_path()
         self.install()
+        self.assertTrue(installed.is_file(), "the fixture npm update must run")
         self.assertEqual(path_before, _user_path(), "-NoPath must preserve the user PATH")
+        launcher = self.home / "bin/xingchi-codex.cmd"
+        selected = re.search(r'^if not defined XINGCHI_CODEX_BIN set "XINGCHI_CODEX_BIN=([^"\r\n]+)"$',
+                             launcher.read_text(encoding="utf-8"), re.MULTILINE)
+        self.assertIsNotNone(selected, "the launcher must pin its selected CLI")
+        self.assertEqual(Path(selected[1]).resolve(strict=True),
+                         (prefix / "codex.cmd").resolve(strict=True))
         # npm's custom directory is absent from both this process's original
         # PATH and the registry. The generated launcher must remember the CLI.
         result = subprocess.run(
-            ["cmd.exe", "/d", "/c", str(self.home / "bin/xingchi-codex.cmd"), "--search"],
+            ["cmd.exe", "/d", "/c", str(launcher), "--search"],
             env=self.env, capture_output=True, text=True, timeout=30,
         )
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
