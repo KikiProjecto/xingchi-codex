@@ -1,8 +1,10 @@
 """Cross-platform launcher permissions and Windows argument transport."""
 
 import importlib.util
+import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -79,6 +81,51 @@ class PermissionDefaultTests(unittest.TestCase):
                 command = runner.codex_command(["-c", payload])
             self.assertEqual(command[:2], ["node.exe", str(entry)])
             self.assertEqual(command[-2:], ["-c", payload])
+
+
+@unittest.skipUnless(os.name == "nt", "Windows batch command transport")
+class WindowsBatchLauncherTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.home = Path(directory.name) / "custom npm prefix"
+        self.home.mkdir()
+        self.probe = self.home / "capture args.py"
+        self.batch = self.home / "codex.cmd"
+        self.batch.write_text(
+            f'@echo off\n"{sys.executable}" "{self.probe}" %*\nexit /b %ERRORLEVEL%\n',
+            encoding="utf-8",
+        )
+
+    def command(self, args):
+        with patch.dict(os.environ, {"XINGCHI_CODEX_BIN": str(self.batch)}):
+            return runner.codex_command(args)
+
+    def test_batch_path_with_spaces_preserves_arguments_and_exit_code(self):
+        self.probe.write_text(
+            "import json, sys\nprint(json.dumps(sys.argv[1:]))\nraise SystemExit(3)\n",
+            encoding="utf-8",
+        )
+        args = ["-c", 'model_reasoning_effort="max"', "--", "task with spaces"]
+        for suffix in (".cmd", ".bat"):
+            with self.subTest(suffix=suffix):
+                self.batch = self.batch.rename(self.batch.with_suffix(suffix))
+                result = subprocess.run(self.command(args), capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+                self.assertEqual(json.loads(result.stdout), ["--no-daemon", FULL, *args])
+
+    def test_batch_path_with_spaces_supports_stdio_history(self):
+        self.probe.write_text(
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    request = json.loads(line)\n"
+            "    if 'id' in request:\n"
+            "        print(json.dumps({'id': request['id'], 'result': request['params']}), flush=True)\n",
+            encoding="utf-8",
+        )
+        with runner.local_history(self.command(["app-server", "--listen", "stdio://"])) as request:
+            self.assertEqual(request("thread/read", threadId="saved-session"),
+                             {"threadId": "saved-session"})
 
 
 if __name__ == "__main__":

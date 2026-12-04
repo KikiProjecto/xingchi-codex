@@ -128,7 +128,8 @@ class WindowsChild:
             process = PROCESSINFO()
             environment = c.create_unicode_buffer("\0".join(
                 f"{key}={env[key]}" for key in sorted(env, key=str.casefold)) + "\0\0")
-            check(dll.CreateProcessW(None, c.create_unicode_buffer(subprocess.list2cmdline(command)),
+            command_line = command if isinstance(command, str) else subprocess.list2cmdline(command)
+            check(dll.CreateProcessW(None, c.create_unicode_buffer(command_line),
                                      None, None, False, 0x80000 | 0x400, environment, str(cwd),
                                      c.byref(startup.startup), c.byref(process)))
             self.process = process.process

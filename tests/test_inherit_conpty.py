@@ -70,13 +70,22 @@ class WindowsChildCleanupTests(unittest.TestCase):
 @unittest.skipUnless(os.name == "nt", "ConPTY is provided by Windows")
 class ConPtyTests(unittest.TestCase):
     def test_child_receives_input_and_transports_output(self):
+        self.check_terminal_transport(raw_command=False)
+
+    def test_raw_command_line_receives_input_and_transports_output(self):
+        self.check_terminal_transport(raw_command=True)
+
+    def check_terminal_transport(self, raw_command):
         from xingchi_conpty import WindowsChild
 
-        child = WindowsChild([sys.executable, "-u", "-c",
-                              "import sys;"
-                              "print('TTY_'+str(all(s.isatty() for s in (sys.stdin,sys.stdout,sys.stderr))),flush=True);"
-                              "print('CONPTY_STDERR',file=sys.stderr,flush=True);"
-                              "print('CONPTY_READY',flush=True);print('REPLY_'+input(),flush=True)"],
+        command = [sys.executable, "-u", "-c",
+                   "import sys;"
+                   "print('TTY_'+str(all(s.isatty() for s in (sys.stdin,sys.stdout,sys.stderr))),flush=True);"
+                   "print('CONPTY_STDERR',file=sys.stderr,flush=True);"
+                   "print('CONPTY_READY',flush=True);print('REPLY_'+input(),flush=True)"]
+        if raw_command:
+            command = subprocess.list2cmdline(command)
+        child = WindowsChild(command,
                              dict(os.environ), Path.cwd(), os.terminal_size((100, 35)))
         self.addCleanup(child.close)
         output = Queue()

@@ -394,7 +394,7 @@ class AppServerBridge:
         session.work = None
 
 
-def run_app_server(command: list[str], env: dict[str, str], runner: Path) -> int:
+def run_app_server(command: list[str] | str, env: dict[str, str], runner: Path) -> int:
     events = Queue()
     if hasattr(sys.stdin, "reconfigure"):
         sys.stdin.reconfigure(encoding="utf-8")

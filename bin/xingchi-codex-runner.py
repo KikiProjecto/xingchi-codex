@@ -102,7 +102,7 @@ def with_hook_options(args: list[str], hooks: list[str]) -> list[str]:
     return [*args[:boundary], *hooks, *args[boundary:]]
 
 
-def codex_command(args: list[str], model: str | None = None, group: str = "sol") -> list[str]:
+def codex_command(args: list[str], model: str | None = None, group: str = "sol") -> list[str] | str:
     command = os.environ.get("XINGCHI_CODEX_BIN") or shutil.which("codex")
     if not command:
         raise RuntimeError("codex not found. Run the installer or install @openai/codex")
@@ -122,7 +122,12 @@ def codex_command(args: list[str], model: str | None = None, group: str = "sol")
         node = shutil.which("node")
         if Path(command).name.casefold() == "codex.cmd" and entry.is_file() and node:
             return [node, str(entry), *full[1:]]
-        return [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", subprocess.list2cmdline(full)]
+        # /s removes one outer quote pair and leaves the quoted batch path
+        # intact. Return the raw command line: putting it inside an argv list
+        # would make subprocess escape its quotes again as literal \" text.
+        shell = subprocess.list2cmdline([os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c"])
+        batch = f'"{command}" ' + subprocess.list2cmdline(full[1:])
+        return f'{shell} "{batch}"'
     return full
 
 
@@ -239,7 +244,7 @@ def run_codex(args: list[str]) -> int:
             return local_history(codex_command(["app-server", "--listen", "stdio://"]), env=child_env)
 
         with automatic_inheritance(Path(__file__).resolve(), options, cwd, child_env) as (auto, hooks, tui_env):
-            def fresh_command(id_: str, directory: Path, model=None) -> list[str]:
+            def fresh_command(id_: str, directory: Path, model=None) -> list[str] | str:
                 with history_request() as request:
                     read_thread(request, id_, directory)
                 kept = replace_model(options, model) if model else options

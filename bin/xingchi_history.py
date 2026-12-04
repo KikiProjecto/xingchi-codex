@@ -57,7 +57,7 @@ def history_sources(id_: str, cwd: Path) -> list[str]:
 
 
 @contextmanager
-def local_history(command: list[str], env: dict[str, str] | None = None):
+def local_history(command: list[str] | str, env: dict[str, str] | None = None):
     # App-server diagnostics must not bypass the foreground terminal renderer.
     # A file cannot fill up like an undrained stderr pipe during initialization.
     with tempfile.TemporaryFile() as diagnostics, subprocess.Popen(
