@@ -269,7 +269,7 @@ class LauncherTests(unittest.TestCase):
     def test_repo_is_codex_only(self):
         self.assertEqual(sorted(p.name for p in (ROOT / "bin").iterdir()
                                 if p.name != "__pycache__"),
-                         ["xingchi", "xingchi-codex", "xingchi-codex-runner.py", "xingchi_auto.py",
+                         ["xingchi", "xingchi-codex", "xingchi-codex-runner.py", "xingchi_appserver.py", "xingchi_auto.py",
                           "xingchi_conpty.py", "xingchi_history.py", "xingchi_tui.py"])
         self.assertFalse((ROOT / "share").exists())
 
@@ -290,6 +290,9 @@ class LauncherTests(unittest.TestCase):
     def test_installers_and_readme_explain_both_keys_and_unified_skills(self):
         unix = (ROOT / "install.sh").read_text(encoding="utf-8")
         windows = (ROOT / "install.ps1").read_text(encoding="utf-8")
+        # Windows keeps the source ASCII for both iex and PowerShell 5.1 files;
+        # display labels are decoded with [regex]::Unescape at runtime.
+        windows = re.sub(r"\\u([0-9a-fA-F]{4})", lambda match: chr(int(match[1], 16)), windows)
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
 
         for text, skill_path in ((unix, ".agents/skills"), (windows, "agents\\skills")):
@@ -331,7 +334,7 @@ class LauncherTests(unittest.TestCase):
             fakepath.mkdir()
             (fakepath / "codex").write_text("#!/bin/sh\necho 'codex-cli 0.173.0'\n")
             (fakepath / "codex").chmod(0o755)
-            payloads = ("xingchi-codex-runner.py", "xingchi_history.py", "xingchi_tui.py", "xingchi_conpty.py")
+            payloads = ("xingchi-codex-runner.py", "xingchi_history.py", "xingchi_tui.py", "xingchi_conpty.py", "xingchi_auto.py", "xingchi_appserver.py")
             target = home / "bin"
             target.mkdir()
             for name in payloads:

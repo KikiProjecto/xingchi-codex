@@ -14,6 +14,7 @@ import tomllib
 from xingchi_auto import automatic_inheritance, record_event
 from xingchi_history import inherited_launch_args, inherit_command, local_history, read_thread, serve_history
 from xingchi_tui import interactive_options, launch_directory, run_tui
+from xingchi_appserver import run_app_server, stdio_app_server
 
 
 DEFAULT_UPSTREAM = "https://api.xingchiapi.com/v1"
@@ -228,6 +229,8 @@ def run_codex(args: list[str]) -> int:
             and not saved_model_is_valid_for_group(group)):
         initial_model = "gpt-6-astra" if use_astra else "gpt-6.1-sol"
     command = codex_command(args, model=initial_model, group=group)
+    if stdio_app_server(args) and os.environ.get("XINGCHI_AUTO_INHERIT", "1") != "0":
+        return run_app_server(command, child_env, Path(__file__).resolve())
     options = interactive_options(args)
     if options is not None and sys.stdin.isatty() and sys.stdout.isatty():
         cwd = launch_directory(args)

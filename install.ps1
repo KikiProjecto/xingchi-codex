@@ -1,4 +1,4 @@
-﻿# xingchi-codex installer for Windows.
+# xingchi-codex installer for Windows.
 # Points the Codex CLI at the Xingchi upstream (OpenAI Responses API).
 # Sol is required; Astra is optional and selected explicitly with --astra.
 #
@@ -44,13 +44,18 @@ $CodexDir = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERP
 $SharedSkills = Join-Path $env:USERPROFILE '.agents\skills'
 $SkipPath = $NoPath -or ($env:XINGCHI_NO_PATH -eq '1')
 
+# Keep this script ASCII: irm | iex preserves a UTF-8 BOM as a command, while
+# Windows PowerShell 5.1 reads BOM-free files using its legacy encoding.
+$SolGroup = [regex]::Unescape('GPT\u516c\u76ca')
+$AstraGroup = [regex]::Unescape('Astra-\u4e13\u5c5e\u4f59\u989d')
+
 if ($Help) {
     Write-Host "usage: install.ps1 [-Yes] [-NoPath]`n"
     Write-Host "Configures Codex for Xingchi (default: $Model)."
-    Write-Host "Required GPT公益/Sol key: $KeyFile"
-    Write-Host "Optional Astra-专属余额 key: $AstraKeyFile"
+    Write-Host "Required ${SolGroup}/Sol key: $KeyFile"
+    Write-Host "Optional ${AstraGroup} key: $AstraKeyFile"
     Write-Host "Separate model catalogs are written under CODEX_HOME (default $CodexDir):"
-    Write-Host "  xingchi-models.json (GPT公益/Sol)"
+    Write-Host "  xingchi-models.json (${SolGroup}/Sol)"
     Write-Host "  xingchi-models-astra.json (Astra)"
     Write-Host "Connects directly to $BaseUrl; the selected key is used for the whole session.`n"
     Write-Host "  -Yes     never prompt; requires XINGCHI_API_KEY; Astra is optional"
@@ -108,17 +113,41 @@ function Test-PythonExe($exe) {
     }
 }
 
-function Get-CodexVersion {
+function Get-CodexVersion($Command) {
     # Windows PowerShell turns native stderr warnings into terminating errors
     # under Stop, even with 2>$null. A valid CLI must not trigger npm reinstall.
     $PreviousErrorAction = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
-        $VersionText = (& codex --version 2>$null | Out-String).Trim()
+        $VersionText = (& $Command --version 2>$null | Out-String).Trim()
         if ($LASTEXITCODE -eq 0) { return $VersionText }
         return ''
     } finally {
         $ErrorActionPreference = $PreviousErrorAction
+    }
+}
+
+function Add-NpmGlobalPath($NpmCommand) {
+    # npm's prefix may come from .npmrc, NPM_CONFIG_PREFIX or a Node manager.
+    # On Windows its command shims live directly in that prefix, not prefix/bin.
+    $NpmPrefix = ''
+    $PreviousErrorAction = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $PrefixText = (& $NpmCommand prefix -g 2>$null | Out-String).Trim()
+        if ($LASTEXITCODE -eq 0) { $NpmPrefix = $PrefixText }
+    } catch { } finally {
+        $ErrorActionPreference = $PreviousErrorAction
+    }
+    $directories = @()
+    if ($NpmPrefix) { $directories += $NpmPrefix }
+    if ($env:APPDATA) { $directories += Join-Path $env:APPDATA 'npm' }
+    foreach ($directory in $directories) {
+        if (Test-Path -LiteralPath (Join-Path $directory 'codex.cmd') -PathType Leaf) {
+            # Keep process-only entries (for example a Node manager's directory).
+            $env:PATH = $directory + [IO.Path]::PathSeparator + $env:PATH
+            return
+        }
     }
 }
 
@@ -153,7 +182,7 @@ if (-not $python) {
     Write-Host 'Python 3.11+ missing, installing with winget...'
     if (Get-Command winget -ErrorAction SilentlyContinue) {
         winget install -e --id Python.Python.3.12 --accept-source-agreements --accept-package-agreements --silent
-        $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+        $env:PATH = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + $env:PATH
     }
     foreach ($candidate in @('python3', 'python', 'py')) {
         $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
@@ -166,15 +195,15 @@ if (-not $python) {
 
 New-Item -ItemType Directory -Force -Path $XDir, $Bin | Out-Null
 
-Write-Host "`n[1/3] GPT公益/Sol API key + optional Astra-专属余额 API key"
+Write-Host "`n[1/3] ${SolGroup}/Sol API key + optional ${AstraGroup} API key"
 $ApiKey = $env:XINGCHI_API_KEY
 if (-not $ApiKey -and (Test-Path $KeyFile)) {
     $ApiKey = (Get-Content $KeyFile -Raw).Trim()
 }
 if (-not $ApiKey) {
     if ($Yes) { throw 'set XINGCHI_API_KEY (your xingchiapi key) or run without -Yes' }
-    Write-Host "`nCreate a GPT公益/Sol key at https://xingchiapi.com/keys, copy it, then paste it here (input is hidden)."
-    $secure = Read-Host 'Paste your GPT公益/Sol xingchiapi API key' -AsSecureString
+    Write-Host "`nCreate a ${SolGroup}/Sol key at https://xingchiapi.com/keys, copy it, then paste it here (input is hidden)."
+    $secure = Read-Host "Paste your ${SolGroup}/Sol xingchiapi API key" -AsSecureString
     $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
     try {
         $ApiKey = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
@@ -194,8 +223,8 @@ if (-not $AstraKey -and (Test-Path $AstraKeyFile)) {
     if ($AstraKey) { Write-Host "  reusing optional Astra key from $AstraKeyFile" }
 }
 if (-not $AstraKey -and -not $Yes) {
-    Write-Host "`nOptional Astra-专属余额 key (press Enter to use GPT公益/Sol only; input is hidden)."
-    $secureAstra = Read-Host 'Paste your Astra-专属余额 xingchiapi API key' -AsSecureString
+    Write-Host "`nOptional ${AstraGroup} key (press Enter to use ${SolGroup}/Sol only; input is hidden)."
+    $secureAstra = Read-Host "Paste your ${AstraGroup} xingchiapi API key" -AsSecureString
     $bstrAstra = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureAstra)
     try {
         $AstraKey = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstrAstra)
@@ -214,9 +243,10 @@ if ($AstraKey) {
 
 Write-Host "`n[2/3] Codex CLI"
 $CliCompatible = $false
-if (Get-Command codex -ErrorAction SilentlyContinue) {
+$CodexCommand = Get-Command codex -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($CodexCommand) {
     try {
-        $CliVersion = Get-CodexVersion
+        $CliVersion = Get-CodexVersion $CodexCommand.Source
         if ($CliVersion) {
             & $python (Join-Path $SelfDir 'lib\config.py') check-cli $CliVersion
             $CliCompatible = ($LASTEXITCODE -eq 0)
@@ -225,28 +255,25 @@ if (Get-Command codex -ErrorAction SilentlyContinue) {
 }
 if (-not $CliCompatible) {
     Write-Host '  installing/updating @openai/codex (0.173.0 or newer required)...'
-    if (-not (Get-Command npm -ErrorAction SilentlyContinue) -and (Get-Command winget -ErrorAction SilentlyContinue)) {
+    $NpmCommand = Get-Command npm -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $NpmCommand -and (Get-Command winget -ErrorAction SilentlyContinue)) {
         Write-Host '  installing Node.js...'
         winget install -e --id OpenJS.NodeJS.LTS --accept-source-agreements --accept-package-agreements --silent
-        $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+        $env:PATH = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + $env:PATH
+        $NpmCommand = Get-Command npm -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     }
-    if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
+    if (-not $NpmCommand) {
         throw 'npm is missing. Install Node.js, then: npm install -g @openai/codex'
     }
-    & npm install -g @openai/codex
+    & $NpmCommand.Source install -g @openai/codex
     if ($LASTEXITCODE -ne 0) { throw 'npm install -g @openai/codex failed' }
-    # This session still has the pre-install PATH, so codex.cmd (dropped in
-    # %APPDATA%\npm) is not visible yet. Refresh before the launchers rely on it.
-    $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
-    $npmBin = Join-Path $env:APPDATA 'npm'
-    if (-not (Get-Command codex -ErrorAction SilentlyContinue) -and (Test-Path (Join-Path $npmBin 'codex.cmd'))) {
-        $env:Path = "$npmBin;$env:Path"
-    }
+    Add-NpmGlobalPath $NpmCommand.Source
+    $CodexCommand = Get-Command codex -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 }
-if (-not (Get-Command codex -ErrorAction SilentlyContinue)) {
-    throw 'codex is not on PATH; add npm to PATH, then rerun the installer'
+if (-not $CodexCommand) {
+    throw 'npm completed but codex.cmd was not found in its global prefix. Check: npm prefix -g'
 }
-$CliVersion = Get-CodexVersion
+$CliVersion = Get-CodexVersion $CodexCommand.Source
 & $python (Join-Path $SelfDir 'lib\config.py') check-cli $CliVersion
 if ($LASTEXITCODE -ne 0) { throw 'Codex update did not install a compatible CLI' }
 
@@ -264,6 +291,7 @@ $runnerPath = Join-Path $Bin 'xingchi-codex-runner.py'
 Copy-Item (Join-Path $SelfDir 'bin\xingchi-codex-runner.py') $runnerPath -Force
 Copy-Item (Join-Path $SelfDir 'bin\xingchi_history.py') (Join-Path $Bin 'xingchi_history.py') -Force
 Copy-Item (Join-Path $SelfDir 'bin\xingchi_tui.py') (Join-Path $Bin 'xingchi_tui.py') -Force
+Copy-Item (Join-Path $SelfDir 'bin\xingchi_appserver.py') (Join-Path $Bin 'xingchi_appserver.py') -Force
 Copy-Item (Join-Path $SelfDir 'bin\xingchi_conpty.py') (Join-Path $Bin 'xingchi_conpty.py') -Force
 Copy-Item (Join-Path $SelfDir 'bin\xingchi_auto.py') (Join-Path $Bin 'xingchi_auto.py') -Force
 
@@ -276,6 +304,7 @@ set "XINGCHI_HOME=__XINGCHI_HOME__"
 set "XINGCHI_UPSTREAM=__BASE_URL__"
 set "XINGCHI_PYTHON=__PYTHON__"
 set "XINGCHI_RUNNER=__RUNNER__"
+if not defined XINGCHI_CODEX_BIN set "XINGCHI_CODEX_BIN=__CODEX__"
 if not exist "%XINGCHI_RUNNER%" (
   echo error: Xingchi runner missing at "%XINGCHI_RUNNER%"; rerun the installer 1>&2
   exit /b 1
@@ -283,19 +312,18 @@ if not exist "%XINGCHI_RUNNER%" (
 "%XINGCHI_PYTHON%" "%XINGCHI_RUNNER%" %*
 exit /b %ERRORLEVEL%
 '@
-$xingchiCmd = $xingchiCmd.Replace('__XINGCHI_HOME__', $XDir).Replace('__BASE_URL__', $BaseUrl).Replace('__PYTHON__', $python).Replace('__RUNNER__', $runnerPath)
+$xingchiCmd = $xingchiCmd.Replace('__XINGCHI_HOME__', $XDir).Replace('__BASE_URL__', $BaseUrl).Replace('__PYTHON__', $python).Replace('__RUNNER__', $runnerPath).Replace('__CODEX__', $CodexCommand.Source)
 [IO.File]::WriteAllText((Join-Path $Bin 'xingchi-codex.cmd'), $xingchiCmd.TrimEnd() + "`r`n")
 
 $statusCmd = @'
 @echo off
 echo API:   __BASE_URL__ (direct)
 echo models and reasoning: use /model in Codex
-echo catalogs: __CODEX_DIR__\xingchi-models.json (GPT公益), __CODEX_DIR__\xingchi-models-astra.json (Astra)
+echo catalogs: __CODEX_DIR__\xingchi-models.json (__SOL_GROUP__), __CODEX_DIR__\xingchi-models-astra.json (Astra)
 if exist "__KEY_FILE__" (echo Sol key   set) else (echo Sol key   missing)
 if exist "__ASTRA_KEY_FILE__" (echo Astra key configured) else (echo Astra key optional; not configured)
 if exist "__SHARED_SKILLS__" (echo skills    __SHARED_SKILLS__ [unified]) else (echo skills    missing)
-where codex >NUL 2>&1
-if errorlevel 1 (echo codex   missing) else (echo codex   installed)
+if exist "__CODEX__" (echo codex   installed) else (echo codex   missing)
 echo.
 echo start with: xingchi-codex
 echo Astra key:  xingchi-codex --astra
@@ -303,14 +331,14 @@ echo Sol model:  xingchi-codex -m gpt-6.1-sol
 echo Astra model: xingchi-codex --astra -m gpt-6-astra
 '@
 # The status command shows that the key is present, never the key itself.
-$statusCmd = $statusCmd.Replace('__BASE_URL__', $BaseUrl).Replace('__KEY_FILE__', $KeyFile).Replace('__ASTRA_KEY_FILE__', $AstraKeyFile).Replace('__CODEX_DIR__', $CodexDir).Replace('__SHARED_SKILLS__', $SharedSkills)
+$statusCmd = $statusCmd.Replace('__BASE_URL__', $BaseUrl).Replace('__KEY_FILE__', $KeyFile).Replace('__ASTRA_KEY_FILE__', $AstraKeyFile).Replace('__CODEX_DIR__', $CodexDir).Replace('__SHARED_SKILLS__', $SharedSkills).Replace('__CODEX__', $CodexCommand.Source).Replace('__SOL_GROUP__', $SolGroup)
 [IO.File]::WriteAllText((Join-Path $Bin 'xingchi.cmd'), $statusCmd.TrimEnd() + "`r`n")
 
 # Refresh the complete runtime in XINGCHI_HOME too, not just the PATH directory.
 $RuntimeBin = Join-Path $XDir 'bin'
 if ([IO.Path]::GetFullPath($RuntimeBin).TrimEnd([char[]]'\/') -ne [IO.Path]::GetFullPath($Bin).TrimEnd([char[]]'\/')) {
     New-Item -ItemType Directory -Path $RuntimeBin -Force | Out-Null
-    foreach ($runtime in @('xingchi-codex.cmd', 'xingchi.cmd', 'xingchi-codex-runner.py', 'xingchi_history.py', 'xingchi_tui.py', 'xingchi_conpty.py', 'xingchi_auto.py')) {
+    foreach ($runtime in @('xingchi-codex.cmd', 'xingchi.cmd', 'xingchi-codex-runner.py', 'xingchi_history.py', 'xingchi_tui.py', 'xingchi_conpty.py', 'xingchi_auto.py', 'xingchi_appserver.py')) {
         Copy-Item (Join-Path $Bin $runtime) (Join-Path $RuntimeBin $runtime) -Force
     }
 }
@@ -340,13 +368,13 @@ if ($SkipPath) {
         Write-Host "PATH updated with $Bin (open a new terminal)"
     }
 }
-$env:Path = "$Bin;$env:Path"
+$env:PATH = "$Bin;$env:PATH"
 
 Write-Host "`n Installation complete"
 Write-Host "  api:   $BaseUrl"
-Write-Host "  Sol key:   $KeyFile (GPT公益; default)"
+Write-Host "  Sol key:   $KeyFile (${SolGroup}; default)"
 if (Test-Path $AstraKeyFile) {
-    Write-Host "  Astra key: $AstraKeyFile (Astra-专属余额; --astra)"
+    Write-Host "  Astra key: $AstraKeyFile (${AstraGroup}; --astra)"
 } else {
     Write-Host '  Astra key: not configured (optional; add XINGCHI_ASTRA_API_KEY or rerun interactively)'
 }
@@ -359,7 +387,7 @@ if ($env:XINGCHI_SKIP_INTEGRATIONS -eq '1') {
     Write-Host "  conflicts: $(Join-Path $XDir 'skill-conflicts.json')"
 }
 Write-Host "`nStart Codex with: xingchi-codex"
-Write-Host '  xingchi-codex --astra      (Astra-专属余额, if astra.key is configured)'
+Write-Host "  xingchi-codex --astra      (${AstraGroup}, if astra.key is configured)"
 Write-Host '  xingchi-codex -m gpt-6.1-sol'
 Write-Host '  xingchi-codex --astra -m gpt-6-astra'
 Write-Host 'Choose your model and reasoning level with /model in Codex.'
@@ -379,4 +407,6 @@ Write-Host 'The key group is selected at launch; /model never switches API keys.
 Write-Host 'Session request/turn limits automatically inherit the stopped session and continue in a fresh chat.'
 Write-Host 'All persisted ancestor history stays accessible; Ctrl-C cancels a pending rollover.'
 Write-Host 'Set XINGCHI_AUTO_INHERIT=0 to disable automatic rollover.'
+Write-Host 'OpenBot/stdio app-server session caps continue automatically (three handoffs per pending turn).'
+Write-Host 'For Kenny and worker recovery procedures, load the bundled openbot-recovery skill.'
 Write-Host 'Check the setup with: xingchi'

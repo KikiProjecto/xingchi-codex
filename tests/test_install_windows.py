@@ -233,8 +233,12 @@ class _ModelsHandler(BaseHTTPRequestHandler):
 class InstallerSourceTests(unittest.TestCase):
     """Static guards: these run on every platform, no PowerShell needed."""
 
-    def test_powershell_installer_has_utf8_bom_for_windows_powershell_51(self):
-        self.assertTrue((ROOT / "install.ps1").read_bytes().startswith(b"\xef\xbb\xbf"))
+    def test_powershell_installer_is_ascii_without_a_bom(self):
+        # A BOM survives irm's text decoding and becomes a command in iex.
+        # ASCII also works with Windows PowerShell 5.1's legacy file encoding.
+        source = (ROOT / "install.ps1").read_bytes()
+        self.assertFalse(source.startswith(b"\xef\xbb\xbf"))
+        self.assertTrue(source.isascii())
 
     def test_no_case_colliding_url_and_key_variables(self):
         # To PowerShell, $Upstream and $upstream are one variable. Any spelling
@@ -266,13 +270,13 @@ class InstallerSourceTests(unittest.TestCase):
 
     def test_installer_refreshes_every_inherit_helper(self):
         code = _installer_code()
-        for name in ("xingchi_history.py", "xingchi_tui.py", "xingchi_conpty.py", "xingchi_auto.py"):
+        for name in ("xingchi_history.py", "xingchi_tui.py", "xingchi_conpty.py", "xingchi_auto.py", "xingchi_appserver.py"):
             self.assertIn(f"Copy-Item (Join-Path $SelfDir 'bin\\{name}') "
                           f"(Join-Path $Bin '{name}') -Force", code)
         self.assertIn("$RuntimeBin = Join-Path $XDir 'bin'", code)
         self.assertIn('Copy-Item (Join-Path $Bin $runtime) (Join-Path $RuntimeBin $runtime) -Force', code)
         for name in ('xingchi-codex.cmd', 'xingchi.cmd', 'xingchi-codex-runner.py',
-                     'xingchi_history.py', 'xingchi_tui.py', 'xingchi_conpty.py', 'xingchi_auto.py'):
+                     'xingchi_history.py', 'xingchi_tui.py', 'xingchi_conpty.py', 'xingchi_auto.py', 'xingchi_appserver.py'):
             self.assertIn("'" + name + "'", code)
 
 
@@ -314,6 +318,120 @@ class PowerShellModuleTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("HOST_MODULE_OK", result.stdout)
+
+
+@unittest.skipUnless(POWERSHELL, "PowerShell is not installed")
+class PowerShellBootstrapTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="xingchi-bootstrap-")
+        self.addCleanup(directory.cleanup)
+        self.home = Path(directory.name)
+        self.fake_bin = self.home / "process bin"
+        self.fake_bin.mkdir()
+        self.prefix = self.home / "custom npm prefix"
+        self.env = {
+            **os.environ,
+            "USERPROFILE": str(self.home),
+            "LOCALAPPDATA": str(self.home / "localappdata"),
+            "APPDATA": str(self.home / "appdata"),
+            "PATH": str(self.fake_bin),
+            "XINGCHI_TEST_INSTALLER": str(ROOT / "install.ps1"),
+            "XINGCHI_TEST_PYTHON": sys.executable,
+            "XINGCHI_TEST_PREFIX": str(self.prefix),
+            "XINGCHI_TEST_PROCESS_BIN": str(self.fake_bin),
+        }
+
+    def powershell(self, code):
+        return subprocess.run(
+            [POWERSHELL, "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", code],
+            env=self.env, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=30,
+        )
+
+    def test_downloaded_header_executes_as_text_without_breaking_param(self):
+        result = self.powershell(
+            "$ErrorActionPreference='Stop'; "
+            "$source=[Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($env:XINGCHI_TEST_INSTALLER)); "
+            "$header=$source.Substring(0,$source.IndexOf('$ErrorActionPreference')); "
+            "Invoke-Expression ($header + \"Write-Output 'PARAM_OK'\");"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("PARAM_OK", result.stdout)
+
+    def test_file_execution_preserves_both_group_labels(self):
+        result = self.powershell(
+            "$ErrorActionPreference='Stop'; "
+            "[Console]::OutputEncoding=New-Object Text.UTF8Encoding($false); "
+            ". $env:XINGCHI_TEST_INSTALLER -Help"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("GPT公益/Sol", result.stdout)
+        self.assertIn("Astra-专属余额", result.stdout)
+
+    def fake_codex(self, path, version):
+        if os.name == "nt":
+            path.with_suffix(".cmd").write_text(f"@echo off\necho codex-cli {version}\n")
+        else:
+            path.write_text(f"#!/bin/sh\nprintf 'codex-cli {version}\\n'\n")
+            path.chmod(0o755)
+
+    def npm_fixture(self):
+        fixture = self.fake_bin / "npm-fixture.py"
+        fixture.write_text(textwrap.dedent("""\
+            import os, pathlib, sys
+            prefix = pathlib.Path(os.environ['XINGCHI_TEST_PREFIX'])
+            if sys.argv[1:] == ['prefix', '-g']:
+                print(prefix)
+            elif sys.argv[1:] == ['install', '-g', '@openai/codex']:
+                prefix.mkdir(parents=True, exist_ok=True)
+                (prefix / 'codex.cmd').write_text('@echo off\\necho codex-cli 0.173.0\\n')
+                if os.name != 'nt':
+                    cli = prefix / 'codex'
+                    cli.write_text("#!/bin/sh\\nprintf 'codex-cli 0.173.0\\\\n'\\n")
+                    cli.chmod(0o755)
+            else:
+                raise SystemExit('Unexpected npm invocation: ' + repr(sys.argv[1:]))
+            """), encoding="utf-8")
+        if os.name == "nt":
+            (self.fake_bin / "npm.cmd").write_text(
+                f'@echo off\n"{sys.executable}" "{fixture}" %*\nexit /b %ERRORLEVEL%\n'
+            )
+        else:
+            npm = self.fake_bin / "npm"
+            npm.write_text(f'#!{sys.executable}\nexec(compile(open({str(fixture)!r}).read(), {str(fixture)!r}, "exec"))\n')
+            npm.chmod(0o755)
+
+    def check_cli_install(self):
+        self.npm_fixture()
+        # Execute the actual CLI stage with real isolated native npm/Codex
+        # fixtures. The key, network, ACL and integration stages never run.
+        result = self.powershell(
+            "$ErrorActionPreference='Stop'; "
+            "$source=[IO.File]::ReadAllText($env:XINGCHI_TEST_INSTALLER); "
+            "$tokens=$null; $errors=$null; "
+            "$ast=[Management.Automation.Language.Parser]::ParseInput($source,[ref]$tokens,[ref]$errors); "
+            "if ($errors.Count) { throw $errors[0] }; "
+            "$functions=$ast.FindAll({param($node) $node -is "
+            "[Management.Automation.Language.FunctionDefinitionAst]},$false); "
+            "foreach ($function in $functions) { . ([scriptblock]::Create($function.Extent.Text)) }; "
+            "$python=$env:XINGCHI_TEST_PYTHON; $SelfDir=Split-Path $env:XINGCHI_TEST_INSTALLER; "
+            "$start=$source.IndexOf('Write-Host \"`n[2/3] Codex CLI\"'); "
+            "$end=$source.IndexOf('Write-Host \"`n[3/3]'); "
+            ". ([scriptblock]::Create($source.Substring($start,$end-$start))); "
+            "$actual=Get-Command codex -CommandType Application | Select-Object -First 1; "
+            "if ((Split-Path $actual.Source) -ne $env:XINGCHI_TEST_PREFIX) { throw 'Wrong Codex selected' }; "
+            "if ($env:PATH.Split([IO.Path]::PathSeparator) -notcontains $env:XINGCHI_TEST_PROCESS_BIN) { "
+            "throw 'Process PATH was lost' }; Write-Output 'CODEX_OK'"
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("CODEX_OK", result.stdout)
+
+    def test_npm_install_finds_custom_prefix_and_preserves_process_path(self):
+        self.check_cli_install()
+
+    def test_npm_update_selects_new_cli_over_an_older_path_copy(self):
+        self.fake_codex(self.fake_bin / "codex", "0.172.0")
+        self.check_cli_install()
 
 
 @unittest.skipUnless(os.name == "nt", "the Windows installer only runs on Windows")
@@ -475,7 +593,7 @@ class WindowsInstallTests(unittest.TestCase):
         target = self.home / "bin"
         target.mkdir()
         payloads = ("xingchi-codex-runner.py", "xingchi_history.py", "xingchi_tui.py",
-                    "xingchi_conpty.py", "xingchi_auto.py")
+                    "xingchi_conpty.py", "xingchi_auto.py", "xingchi_appserver.py")
         for name in payloads:
             (target / name).write_text("# stale installation\n")
         self.install()
@@ -529,6 +647,28 @@ class WindowsInstallTests(unittest.TestCase):
         self.install()
         self.assertFalse((self.home / "forbidden-install.txt").exists())
         self.assertIn("Installation complete", self._result.stdout)
+
+    def test_custom_npm_prefix_works_after_install_and_in_a_fresh_terminal(self):
+        prefix = self.home / "custom npm prefix"
+        prefix.mkdir()
+        (self.home / "fakebin/codex.cmd").replace(prefix / "codex.cmd")
+        (self.home / "fakebin/npm.cmd").write_text(
+            '@echo off\nif "%~1"=="prefix" (\n'
+            f'  echo {prefix}\n  exit /b 0\n)\n'
+            'if "%~1 %~2 %~3"=="install -g @openai/codex" exit /b 0\n'
+            'exit /b 91\n'
+        )
+        path_before = _user_path()
+        self.install()
+        self.assertEqual(path_before, _user_path(), "-NoPath must preserve the user PATH")
+        # npm's custom directory is absent from both this process's original
+        # PATH and the registry. The generated launcher must remember the CLI.
+        result = subprocess.run(
+            ["cmd.exe", "/d", "/c", str(self.home / "bin/xingchi-codex.cmd"), "--search"],
+            env=self.env, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertEqual((self.home / "selected-key.txt").read_text().strip(), KEY)
 
     def test_launcher_forwards_model_effort_and_exit_code(self):
         self.install()

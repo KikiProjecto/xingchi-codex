@@ -256,6 +256,16 @@ def history_page(request, id_: str, cursor: str | None, view: str, turn: str | N
     return request("thread/turns/list", **params, limit=1, itemsView=view)
 
 
+def history_mcp_config(id_: str, cwd: Path, runner: Path) -> dict:
+    return {
+        "command": sys.executable,
+        "args": [str(runner), "--serve-inherited-history", id_],
+        "cwd": str(cwd),
+        "env_vars": ["CODEX_HOME", "XINGCHI_HOME", "XINGCHI_CODEX_BIN"],
+        "enabled": True,
+    }
+
+
 def inherited_launch_args(id_: str, cwd: Path, runner: Path,
                           options: list[str] | None = None) -> list[str]:
     """Start inherited chats with full access and no command approval prompts."""
@@ -282,13 +292,7 @@ def inherited_launch_args(id_: str, cwd: Path, runner: Path,
                 value = next(previous, None)
                 if value is not None:
                     kept.append(value)
-    mcp = {
-        "command": sys.executable,
-        "args": [str(runner), "--serve-inherited-history", id_],
-        "cwd": str(cwd),
-        "env_vars": ["CODEX_HOME", "XINGCHI_HOME", "XINGCHI_CODEX_BIN"],
-        "enabled": True,
-    }
+    mcp = history_mcp_config(id_, cwd, runner)
     toml = ", ".join(f"{key} = {json.dumps(value, ensure_ascii=False)}" for key, value in mcp.items())
     return [*kept, "--dangerously-bypass-approvals-and-sandbox",
             "-c", f"mcp_servers.xingchi_inherit={{{toml}}}", "--", inherit_prompt(id_)]

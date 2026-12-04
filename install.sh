@@ -221,6 +221,7 @@ cp "$SRC/bin/xingchi_history.py" "$BIN/xingchi_history.py"
 cp "$SRC/bin/xingchi_tui.py" "$BIN/xingchi_tui.py"
 cp "$SRC/bin/xingchi_conpty.py" "$BIN/xingchi_conpty.py"
 cp "$SRC/bin/xingchi_auto.py" "$BIN/xingchi_auto.py"
+cp "$SRC/bin/xingchi_appserver.py" "$BIN/xingchi_appserver.py"
 chmod 755 "$BIN/xingchi-codex" "$BIN/xingchi" "$BIN/xingchi-codex-runner.py"
 echo "  installed $BIN/xingchi-codex"
 
@@ -228,7 +229,7 @@ echo "  installed $BIN/xingchi-codex"
 # Copy the complete helper set together so /inherit never uses stale modules.
 mkdir -p "$XDIR/bin"
 if [ "$(CDPATH= cd -- "$XDIR/bin" && pwd -P)" != "$(CDPATH= cd -- "$BIN" && pwd -P)" ]; then
-  for runtime in xingchi-codex xingchi xingchi-codex-runner.py xingchi_history.py xingchi_tui.py xingchi_conpty.py xingchi_auto.py; do
+  for runtime in xingchi-codex xingchi xingchi-codex-runner.py xingchi_history.py xingchi_tui.py xingchi_conpty.py xingchi_auto.py xingchi_appserver.py; do
     cp "$BIN/$runtime" "$XDIR/bin/$runtime"
   done
 fi
@@ -316,6 +317,8 @@ echo 'The key group is selected at launch; /model never switches API keys.'
 echo 'Session request/turn limits automatically inherit the stopped session and continue in a fresh chat.'
 echo 'All persisted ancestor history stays accessible; Ctrl-C cancels a pending rollover.'
 echo 'Set XINGCHI_AUTO_INHERIT=0 to disable automatic rollover.'
+echo 'OpenBot/stdio app-server session caps continue automatically (three handoffs per pending turn).'
+echo 'For Kenny and worker recovery procedures, load the bundled openbot-recovery skill.'
 echo "Check the setup with:"
 if command -v xingchi >/dev/null 2>&1; then
   echo "  xingchi"

@@ -163,11 +163,25 @@ class _Handler(BaseHTTPRequestHandler):
             namespaced = any(tool.get("name") == history_namespace for tool in body.get("tools", []))
             qualified = f"{history_namespace}__{history_tool}"
             flat = any(tool.get("name") == qualified for tool in body.get("tools", []))
-            if getattr(self.server, "call_inherit_tool", False) and (namespaced or flat):
+            history_args = None
+            if getattr(self.server, "page_inherit_history", False):
+                outputs = [item for item in body["input"] if item.get("type") == "function_call_output"]
+                for part in outputs[-1].get("output", []) if outputs else []:
+                    if not isinstance(part, dict):
+                        continue
+                    try:
+                        page = json.loads(part.get("text", ""))
+                    except ValueError:
+                        continue
+                    if isinstance(page, dict) and page.get("nextCursor"):
+                        history_args = {"cursor": page["nextCursor"]}
+            if (getattr(self.server, "call_inherit_tool", False) or history_args is not None) and (namespaced or flat):
                 self.server.call_inherit_tool = False
-                message = {"id": "fc_smoke", "type": "function_call", "call_id": "call_smoke",
+                number = getattr(self.server, "history_calls", 0) + 1
+                self.server.history_calls = number
+                message = {"id": f"fc_smoke_{number}", "type": "function_call", "call_id": f"call_smoke_{number}",
                            "name": history_tool if namespaced else qualified,
-                           "arguments": json.dumps(getattr(self.server, "inherit_tool_arguments", {})),
+                           "arguments": json.dumps(history_args or getattr(self.server, "inherit_tool_arguments", {})),
                            "status": "completed"}
                 if namespaced:
                     message["namespace"] = history_namespace
@@ -425,6 +439,108 @@ class SmokeTests(unittest.TestCase):
         self.assertIn("Smoke reply.", json.dumps(body["input"]))
         for path, content in originals.items():
             self.assertEqual(path.read_bytes(), content, "Fork modified the source session")
+
+    def test_app_server_continues_a_capped_turn_in_a_fresh_thread(self):
+        from queue import Queue
+
+        self.configure()
+        self.server.complete_responses = True
+        config = self.home / ".codex/config.toml"
+        config.write_text('model_auto_compact_token_limit = 1000000\n' + config.read_text())
+        messages = Queue()
+        with tempfile.TemporaryFile(mode="w+") as diagnostics:
+            process = subprocess.Popen(
+                ["sh", str(ROOT / "bin/xingchi-codex"), "app-server", "--listen", "stdio://"],
+                env=self.env, cwd=self.home, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=diagnostics, text=True,
+            )
+
+            def read():
+                for line in process.stdout:
+                    messages.put(json.loads(line))
+                messages.put(None)
+
+            reader = threading.Thread(target=read, daemon=True)
+            reader.start()
+
+            def send(method, params, id_=None):
+                message = {"method": method, "params": params}
+                if id_ is not None:
+                    message["id"] = id_
+                process.stdin.write(json.dumps(message) + "\n")
+                process.stdin.flush()
+
+            observed = []
+
+            def until(predicate):
+                deadline = time.monotonic() + 30
+                while True:
+                    message = messages.get(timeout=max(0, deadline - time.monotonic()))
+                    self.assertIsNotNone(message, "App server exited during recovery")
+                    observed.append(message)
+                    if predicate(message):
+                        return message
+
+            try:
+                send("initialize", {"clientInfo": {"name": "openbot_test", "version": "1.0"}}, 1)
+                self.assertNotIn("error", until(lambda m: m.get("id") == 1))
+                send("initialized", {})
+                send("thread/start", {"cwd": str(self.home), "model": "gpt-6.1-sol",
+                                      "approvalPolicy": "never", "sandbox": "danger-full-access"}, 2)
+                public = until(lambda m: m.get("id") == 2)["result"]["thread"]["id"]
+                send("turn/start", {"threadId": public, "input": [
+                    {"type": "text", "text": "Remember OPENBOT_HISTORY_MARKER_71."}]}, 3)
+                until(lambda m: m.get("method") == "turn/completed")
+                self.server.limited_session = public
+                self.server.call_inherit_tool = True
+                self.server.page_inherit_history = True
+                observed.clear()
+                send("turn/start", {"threadId": public, "input": [
+                    {"type": "text", "text": "Finish the interrupted task."}]}, 4)
+                started = until(lambda m: m.get("id") == 4)
+                self.assertNotIn("error", started)
+                logical_turn = started["result"]["turn"]["id"]
+                completed = until(lambda m: m.get("method") == "turn/completed")
+                self.assertEqual(completed["params"]["turn"]["status"], "completed", completed)
+                self.assertEqual(completed["params"]["threadId"], public)
+                self.assertEqual(completed["params"]["turn"]["id"], logical_turn)
+                self.assertFalse(any(m.get("method") == "error" for m in observed), observed)
+                posts = [r for r in self.server.requests if r["method"] == "POST"]
+                fresh = [r for r in posts if r["headers"].get("session-id") != public]
+                self.assertTrue(fresh, "Recovery must allocate a new upstream session")
+                first_input = json.dumps(json.loads(fresh[0]["body"])["input"])
+                self.assertIn(public, first_input)
+                self.assertNotIn("OPENBOT_HISTORY_MARKER_71", first_input)
+                self.assertIn("OPENBOT_HISTORY_MARKER_71", json.dumps(json.loads(fresh[-1]["body"])["input"]))
+                self.assertTrue(all(r["headers"].get("authorization") == f"Bearer {KEY}" for r in fresh))
+                send("turn/start", {"threadId": public, "input": [
+                    {"type": "text", "text": "Continue after recovery."}]}, 5)
+                until(lambda m: m.get("id") == 5)
+                self.assertEqual(until(lambda m: m.get("method") == "turn/completed")
+                                 ["params"]["turn"]["status"], "completed")
+            finally:
+                process.stdin.close()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+                reader.join(timeout=2)
+                process.stdout.close()
+
+        # OpenBot can restart its provider and still refer to the original ID.
+        # The private pointer must lead it to the latest saved continuation.
+        sys.path.insert(0, str(ROOT / "bin"))
+        from xingchi_history import local_history
+        with local_history(["sh", str(ROOT / "bin/xingchi-codex"), "app-server"], env=self.env) as request:
+            resumed = request("thread/resume", threadId=public)
+            self.assertEqual(resumed["thread"]["id"], public)
+            page = request("thread/turns/list", threadId=public, sortDirection="desc", limit=1, itemsView="full")
+            self.assertIn("Continue after recovery.", json.dumps(page))
+
+    def test_app_server_continues_after_the_reported_twenty_turn_limit(self):
+        self.server.session_limit_code = "session_turn_limit_exceeded"
+        self.test_app_server_continues_a_capped_turn_in_a_fresh_thread()
 
     def test_inherit_reads_saved_history_and_starts_a_fresh_tui_session(self):
         import fcntl
