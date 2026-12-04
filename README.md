@@ -98,6 +98,11 @@ Windows (PowerShell 5.1+)
 powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/kikiprojecto/xingchi-codex/main/install.ps1 | iex"
 ```
 
+Windows setup checks npm's global prefix after installing Codex, including
+custom prefixes and Node version manager installations. The generated
+launchers remember the selected Codex path so it works in a new terminal even
+when npm's global directory is absent from PATH.
+
 The installer:
 
 1. Asks for the required **GPT公益/Sol API key**, then offers an optional
@@ -340,8 +345,51 @@ are available to both without a separate copy or synchronization job.
 
 The command preserves custom desktop fields, backs up an existing desktop
 entry before its first change, and refuses to overwrite an unrelated command
-at `~/.local/bin/openbot`. An already-running OpenBot process needs a restart
-to read the launcher override.
+at `~/.local/bin/openbot`. Existing login autostart entries also use the wrapper;
+their enabled/disabled state is preserved, and absent entries are not created.
+On systemd desktops, `~/.config/environment.d/60-xingchi-openbot.conf` also sets
+the non-secret `OPENBOT_CODEX_PATH` for user-manager applications. This keeps
+the provider override available after reboot even when OpenBot refreshes its
+autostart entry to point directly at its own binary. No key is stored there.
+Run `systemctl --user daemon-reload` to load that setting for the current user
+manager. An already-running OpenBot process needs a full quit and restart to
+read the launcher override.
+
+#### Automatic recovery and Kenny's guide
+
+The launcher now detects `session_turn_limit_exceeded` and
+`session_request_limit_exceeded` on OpenBot's stdio app-server connection. It
+starts a fresh backend session with the read-only `/inherit` history tool and
+continues the pending turn while retaining OpenBot's public thread and turn IDs.
+Other agent threads can keep running. The current turn's options and explicit
+thread settings observed on the connection are retained, including permissions
+and model; recovery never switches key groups.
+
+Recovery allows up to three handoffs per pending user turn, with a 20-second
+timeout for each internal setup request. Authentication, balance, ordinary 429s,
+and unrelated errors are surfaced for diagnosis. A failed handoff also surfaces
+the failure instead of retrying indefinitely. Saved, same-directory history is
+required; ephemeral threads and standalone tool-output turns need manual
+reconciliation. Terminal chats also recover automatically; `exec` still uses
+manual `/inherit`.
+
+Private restart pointers under `~/.codex/xingchi-continuations` (or `CODEX_HOME`)
+store replacement thread IDs only. Original saved sessions are retained. The
+bridge is included by both installers in the PATH and Xingchi runtime copies.
+Reload existing OpenBot provider processes after coordinating active tasks to
+load the update. For temporary diagnosis, `XINGCHI_AUTO_INHERIT=0` disables both
+automatic handoff and pointer routing for new processes.
+
+Kenny and workers can use the bundled
+[`openbot-recovery` skill](skills/openbot-recovery/SKILL.md). Its
+[troubleshooting guide](skills/openbot-recovery/references/troubleshooting.md)
+covers session limits, credentials, model/catalog errors, HTTP/network failures,
+compaction, tools, permissions, restart/rollback, and concurrent-agent recovery.
+The normal integration step makes bundled skills available through
+`~/.agents/skills`; installations using `XINGCHI_SKIP_INTEGRATIONS=1` do not add
+new skills automatically. Ask Kenny to load `openbot-recovery` when coordinating
+a failed Xingchi worker. This guide does not modify Kenny's saved persona or
+send messages to other agents.
 
 ### Continue saved work with `/inherit` (recommended for session limits)
 
