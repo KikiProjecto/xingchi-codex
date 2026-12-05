@@ -26,7 +26,7 @@ from test_install_windows import (
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_FILES = (
     "xingchi-codex", "xingchi", "xingchi-codex-runner.py", "xingchi_history.py",
-    "xingchi_tui.py", "xingchi_conpty.py", "xingchi_auto.py",
+    "xingchi_tui.py", "xingchi_conpty.py", "xingchi_auto.py", "xingchi_appserver.py",
 )
 
 
