@@ -591,6 +591,7 @@ instead of repeatedly forking the capped conversation.
 | `model_not_found` | Xingchi rejected that exact model ID for the selected key group. Rerun the installer to refresh both `/v1/models` responses; catalog visibility does not grant access or imply every model accepts Codex text requests. |
 | `Upstream request failed` (`upstream_error`, HTTP 400) | Xingchi rejects the `custom_tool_call` items Codex writes for its experimental Code Mode `exec` tool. The generated catalog keeps that tool off; a session started before this fix still replays those items, so start a new `xingchi-codex` session instead of resuming the old one. |
 | `Error running remote compact task` | Rerun the updated installer, restart `xingchi-codex`, and resume the session. The provider must set `capabilities.remote_compaction = "unsupported"` so compaction uses ordinary Responses requests. |
+| `■ rate limit exceeded: Upstream rate limit exceeded, please retry later` | The selected upstream API key or account is rate-limited. Replace the selected key with a valid key from <https://xingchiapi.com/keys>, rerun the installer, and restart Codex. For the default GPT公益/Sol group update `~/.xingchi/upstream.key`; for Astra update `~/.xingchi/astra.key` and launch with `xingchi-codex --astra`. Do not paste keys into this repository or into bug reports. |
 | `401` on install | The key is wrong or expired. Create a new one at <https://xingchiapi.com/keys>. |
 | Restart needed | If Codex was already running, fully quit it so it reloads `~/.codex/config.toml`. |
 
@@ -601,6 +602,12 @@ mv ~/.codex/config.toml.xingchi.bak ~/.codex/config.toml
 ```
 
 The installer adds the launcher directory to your shell PATH if needed.
+
+To change the key without exposing it in shell history, rerun the installer
+without `--yes` and paste the replacement key at the hidden prompt. You can
+also set `XINGCHI_API_KEY` for a one-time install, then unset it after the
+installer finishes. Existing Codex/OpenBot processes must be fully quit and
+restarted after the key change.
 
 ### MCP startup errors
 
